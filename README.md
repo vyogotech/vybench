@@ -432,6 +432,7 @@ snapcraft --destructive-mode
 
 ## Documentation
 
+* [Changelog](CHANGELOG.md)
 * [Developer Cheatsheet](docs/developer-cheatsheet.md)
 * [Architectural Comparison (Vybench vs. Host Scripts vs. Docker)](docs/comparison.md)
 * [Linux Snap Installation Guide](docs/snap-install.md)
