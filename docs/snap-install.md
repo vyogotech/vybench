@@ -164,34 +164,95 @@ jobs from different benches never mix.
 
 ---
 
-## 5. Databases (MariaDB or PostgreSQL)
+## 5. Datastores (MariaDB, Redis & PostgreSQL)
 
-The `vybench` snap bundles **MariaDB 11.8**. Each bench and site independently chooses
-MariaDB or PostgreSQL — there is no separate PostgreSQL-flavoured snap. A PostgreSQL bench
-talks to a PostgreSQL 16 server on the same host, reachable on `127.0.0.1:5432`, installed
-however you prefer (a distro package, a container, or your own build).
+Both **MariaDB 11.8** and **Redis 7** are bundled and managed as independent components.
+Each has a `provider` setting (`bundled`, `external`, or `none`) that you can choose at
+install time or change at any time later:
+
+| Provider | Bundled service | App tier (`web`, workers, `scheduler`, `socketio`, `nginx`) |
+| :--- | :--- | :--- |
+| `bundled` (default) | Enabled and started by the snap | Runs (in production mode) |
+| `external` | Stopped and disabled | Runs against the configured external host/URL |
+| `none` | Stopped and disabled | Kept off until a provider is added (a PostgreSQL or SQLite bench does not require MariaDB) |
+
+### Skipping or Choosing External Datastores at Install
+
+```bash
+# Skip bundled MariaDB and Redis (add or point at external ones later)
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh \
+  | sh -s -- --no-mariadb --no-redis
+
+# Use external MariaDB and Redis from the start
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh \
+  | sh -s -- --db-host db.internal --db-port 3306 --redis-url redis://cache.internal:6379
+
+# Use MariaDB / Redis already running on this host (127.0.0.1:3306 / :6379)
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh \
+  | sh -s -- --mariadb external --redis external
+```
+
+On a fresh install, the installer also purges the empty initial datadir of any skipped or
+externalised component. Existing installs are never purged automatically.
+
+### Adding, Switching, or Removing Later
+
+```bash
+# Switch to an external MariaDB (stops bundled MariaDB, updates bench config, recycles workers)
+sudo snap set vybench mariadb.provider=external mariadb.host=db.internal mariadb.port=3306
+
+# Switch to external Redis (one URL for both, or cache-url and queue-url separately)
+sudo snap set vybench redis.provider=external redis.url=redis://cache.internal:6379
+sudo snap set vybench redis.provider=external \
+  redis.cache-url=redis://cache.internal:6379/0 \
+  redis.queue-url=redis://queue.internal:6379/1
+
+# Remove (stop and disable) without deleting data — safe to re-enable later
+sudo snap set vybench mariadb.provider=none
+sudo snap set vybench redis.provider=none
+
+# Delete the bundled datadir once stopped (refuses if site databases remain unless =force)
+sudo snap set vybench mariadb.purge=true    # or mariadb.purge=force after backing up
+sudo snap set vybench redis.purge=true
+
+# Add the bundled server back later (reuses preserved data, or initialises fresh if purged)
+sudo snap set vybench mariadb.provider=bundled
+sudo snap set vybench redis.provider=bundled
+```
+
+### PostgreSQL & SQLite
+
+There is no separate PostgreSQL-flavoured snap. A PostgreSQL bench talks to an external
+PostgreSQL server (default `127.0.0.1:5432`, or any host via `--db-host`). If you only
+run PostgreSQL or SQLite benches, you can turn off and purge the bundled MariaDB without
+stopping the web and worker services (`sudo snap set vybench mariadb.provider=none`).
 
 ### Creating Sites
 
 ```bash
-# A MariaDB site (the bundled server, over its own UNIX socket)
+# A MariaDB site on the bundled server (over its own UNIX socket)
 bench new-site maria.localhost --db-type mariadb --admin-password admin
 
-# A PostgreSQL site (talks to a server on 127.0.0.1:5432)
+# A MariaDB site when mariadb.provider=external
+bench new-site maria.localhost --admin-password admin \
+  --db-root-username root --db-root-password <mariadb-root-password>
+
+# A PostgreSQL site (talks to an external PostgreSQL server)
 bench new-site pg.localhost --db-type postgres --admin-password admin \
   --db-root-username postgres --db-root-password <postgres-root-password>
 ```
 
 ### Direct Database Client Tools
 
-```bash
-# MariaDB client (bundled)
-vybench.mysql -u root -p -S /var/snap/vybench/common/run/mysql.sock
+The bundled clients isolate themselves from host `/etc/mysql` defaults (`--no-defaults`),
+and PostgreSQL (`psql`, `pg_dump`, `pg_restore`) and `sqlite3` clients are bundled inside
+the snap environment for `bench`:
 
-# PostgreSQL client: use the one installed alongside your PostgreSQL server, e.g.
-psql -U postgres -h 127.0.0.1
-pg_dump -U postgres mydb > dump.sql
-pg_restore -U postgres -d mydb dump.sql
+```bash
+# MariaDB client (bundled server, or pass -h <host> -P <port> for external)
+vybench.mysql -u root -p -S /var/snap/vybench/common/run/mysql.sock
+vybench.mysqldump -u root -p -S /var/snap/vybench/common/run/mysql.sock <db> > dump.sql
+vybench.redis-cli
 ```
 
 ---

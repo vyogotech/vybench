@@ -62,6 +62,17 @@ cat <<'EOF'
     sudo snap set vybench bind=0.0.0.0      # expose on LAN
     sudo snap get vybench mode              # view current mode
 
+  DATASTORES (MariaDB & Redis: bundled | external | none)
+
+    sudo snap set vybench mariadb.provider=external mariadb.host=db.lan
+    sudo snap set vybench mariadb.provider=none        # stop & disable (keeps data)
+    sudo snap set vybench mariadb.purge=true           # delete bundled DB data
+    sudo snap set vybench mariadb.provider=bundled     # add/re-enable bundled DB
+    sudo snap set vybench redis.provider=external redis.url=redis://cache.lan:6379
+    sudo snap set vybench redis.provider=none          # stop & disable Redis
+    sudo snap set vybench redis.purge=true             # delete bundled Redis data
+    sudo snap get vybench mariadb redis                # inspect datastore config
+
   CLIENT TOOLS
 
     vybench.mysql                           # MariaDB client

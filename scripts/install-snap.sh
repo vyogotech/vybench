@@ -29,6 +29,11 @@ DO_GROUP=1
 DEV_MODE=0
 DRY_RUN=0
 NEED_RELOGIN=0
+MARIADB_PROVIDER=""
+DB_HOST=""
+DB_PORT=""
+REDIS_PROVIDER=""
+REDIS_URL=""
 
 usage() {
   cat <<EOF
@@ -46,6 +51,20 @@ Usage: install-snap.sh [options]
   --no-group           do not add the user to the '$DAEMON_GROUP' group
   --dry-run            print what would be done, change nothing
   -h, --help           show this help
+
+Datastores (each can be changed later with 'sudo snap set $SNAP_NAME ...'):
+  --mariadb PROVIDER   bundled (default) | external | none
+  --db-host HOST       external MariaDB host (implies --mariadb external)
+  --db-port PORT       external MariaDB port (default 3306)
+  --redis PROVIDER     bundled (default) | external | none
+  --redis-url URL      external Redis, e.g. redis://cache.lan:6379
+                       (implies --redis external)
+  --no-mariadb         same as --mariadb none
+  --no-redis           same as --redis none
+
+  'external' without a host/URL means a server on this machine on the standard
+  port (MariaDB 3306, Redis 6379). With 'none' the web/worker services stay off
+  until one is added.
 EOF
 }
 
@@ -99,10 +118,43 @@ while [ $# -gt 0 ]; do
     --no-alias)        DO_ALIAS=0 ;;
     --no-group)        DO_GROUP=0 ;;
     --dry-run)         DRY_RUN=1 ;;
+    --mariadb)         need_value "$@"; MARIADB_PROVIDER="$2"; shift ;;
+    --mariadb=*)       MARIADB_PROVIDER="${1#*=}" ;;
+    --no-mariadb)      MARIADB_PROVIDER="none" ;;
+    --db-host)         need_value "$@"; DB_HOST="$2"; shift ;;
+    --db-host=*)       DB_HOST="${1#*=}" ;;
+    --db-port)         need_value "$@"; DB_PORT="$2"; shift ;;
+    --db-port=*)       DB_PORT="${1#*=}" ;;
+    --redis)           need_value "$@"; REDIS_PROVIDER="$2"; shift ;;
+    --redis=*)         REDIS_PROVIDER="${1#*=}" ;;
+    --no-redis)        REDIS_PROVIDER="none" ;;
+    --redis-url)       need_value "$@"; REDIS_URL="$2"; shift ;;
+    --redis-url=*)     REDIS_URL="${1#*=}" ;;
     -h|--help)         usage; exit 0 ;;
     *)                 die "unknown option: $1 (see --help)" ;;
   esac
   shift
+done
+
+# A host or URL implies an external server.
+if [ -n "$DB_HOST$DB_PORT" ]; then
+  [ -z "$MARIADB_PROVIDER" ] || [ "$MARIADB_PROVIDER" = "external" ] || die "--db-host/--db-port need --mariadb external, not '$MARIADB_PROVIDER'"
+  MARIADB_PROVIDER="external"
+fi
+if [ -n "$REDIS_URL" ]; then
+  [ -z "$REDIS_PROVIDER" ] || [ "$REDIS_PROVIDER" = "external" ] || die "--redis-url needs --redis external, not '$REDIS_PROVIDER'"
+  REDIS_PROVIDER="external"
+fi
+for pair in "mariadb:$MARIADB_PROVIDER" "redis:$REDIS_PROVIDER"; do
+  case "${pair#*:}" in
+    ""|bundled|external|none) ;;
+    *) die "invalid --${pair%%:*} '${pair#*:}': expected bundled, external or none" ;;
+  esac
+done
+# These become `snap set key=value` words; the configure hook validates them
+# properly, this only keeps them from being split.
+for v in "$DB_HOST" "$DB_PORT" "$REDIS_URL"; do
+  case "$v" in *[[:space:]]*) die "invalid value '$v': must not contain spaces" ;; esac
 done
 
 # ---------------------------------------------------------------- preflight --
@@ -143,15 +195,49 @@ if [ "$DO_GROUP" = 1 ] && ! id "$TARGET_USER" >/dev/null 2>&1; then
 fi
 
 # ------------------------------------------------------------------ install --
+FRESH_INSTALL=0
+if snap list "$SNAP_NAME" >/dev/null 2>&1; then WAS_INSTALLED=1; else WAS_INSTALLED=0; fi
 if [ -n "$SNAP_FILE" ]; then
   [ -f "$SNAP_FILE" ] || die "snap file not found: $SNAP_FILE"
   say "Installing $SNAP_NAME from $SNAP_FILE"
   asroot snap install --dangerous "$SNAP_FILE"
-elif snap list "$SNAP_NAME" >/dev/null 2>&1; then
+  [ "$WAS_INSTALLED" = 1 ] || FRESH_INSTALL=1
+elif [ "$WAS_INSTALLED" = 1 ]; then
   say "$SNAP_NAME is already installed; leaving it as is (use 'sudo snap refresh $SNAP_NAME' to upgrade)"
 else
-  say "Installing $SNAP_NAME from the '$CHANNEL' channel (MariaDB and Redis start automatically)"
+  say "Installing $SNAP_NAME from the '$CHANNEL' channel"
   asroot snap install "$SNAP_NAME" --channel="$CHANNEL"
+  FRESH_INSTALL=1
+fi
+
+# --------------------------------------------------------------- datastores --
+# `snap install` cannot take options, so these are applied straight after it.
+# Only what was asked for is set: re-running without these flags leaves an
+# existing install's datastore settings alone.
+SET_ARGS=""
+[ -z "$MARIADB_PROVIDER" ] || SET_ARGS="$SET_ARGS mariadb.provider=$MARIADB_PROVIDER"
+[ -z "$DB_HOST" ]          || SET_ARGS="$SET_ARGS mariadb.host=$DB_HOST"
+[ -z "$DB_PORT" ]          || SET_ARGS="$SET_ARGS mariadb.port=$DB_PORT"
+[ -z "$REDIS_PROVIDER" ]   || SET_ARGS="$SET_ARGS redis.provider=$REDIS_PROVIDER"
+[ -z "$REDIS_URL" ]        || SET_ARGS="$SET_ARGS redis.url=$REDIS_URL"
+if [ -n "$SET_ARGS" ]; then
+  say "Configuring datastores:$SET_ARGS"
+  # shellcheck disable=SC2086  # deliberate word splitting; values have no spaces
+  asroot snap set "$SNAP_NAME" $SET_ARGS
+  # On a fresh install the bundled server's first boot has already created an
+  # (empty) datadir before the setting above could be applied. Nothing can be
+  # in it yet, so remove it; snapd stopped the server when `snap set` returned.
+  # An existing install is never purged here -- that is the user's call.
+  if [ "$FRESH_INSTALL" = 1 ]; then
+    for comp in mariadb:"$MARIADB_PROVIDER" redis:"$REDIS_PROVIDER"; do
+      case "${comp#*:}" in
+        external|none)
+          if ! asroot snap set "$SNAP_NAME" "${comp%%:*}.purge=true"; then
+            warn "could not remove the unused bundled ${comp%%:*} data; retry later with: sudo snap set $SNAP_NAME ${comp%%:*}.purge=true"
+          fi ;;
+      esac
+    done
+  fi
 fi
 
 # ------------------------------------------------------------------ aliases --
@@ -239,6 +325,31 @@ if [ "$NEED_RELOGIN" = 1 ]; then
   Log out and back in, or in this terminal run:
 
       newgrp $DAEMON_GROUP
+
+EOF
+fi
+MARIADB_NOW="$(snap get "$SNAP_NAME" mariadb.provider 2>/dev/null || true)"
+REDIS_NOW="$(snap get "$SNAP_NAME" redis.provider 2>/dev/null || true)"
+[ -n "$MARIADB_NOW" ] || MARIADB_NOW="${MARIADB_PROVIDER:-bundled}"
+[ -n "$REDIS_NOW" ] || REDIS_NOW="${REDIS_PROVIDER:-bundled}"
+cat <<EOF
+  Datastores: MariaDB=$MARIADB_NOW  Redis=$REDIS_NOW   (change any time: sudo snap set $SNAP_NAME mariadb.provider=... redis.provider=...)
+
+EOF
+if [ "$MARIADB_NOW" = "none" ] || [ "$REDIS_NOW" = "none" ]; then
+  cat <<EOF
+  The web and worker services stay off until both are configured, e.g.:
+      sudo snap set $SNAP_NAME mariadb.provider=bundled
+      sudo snap set $SNAP_NAME mariadb.provider=external mariadb.host=db.lan
+      sudo snap set $SNAP_NAME redis.provider=external redis.url=redis://cache.lan:6379
+  (A PostgreSQL bench does not need MariaDB.)
+
+EOF
+fi
+if [ "$MARIADB_NOW" = "external" ]; then
+  cat <<EOF
+  External MariaDB: pass its root credentials when creating a site, e.g.
+      $BENCH_CMD new-site dev.localhost --admin-password admin --db-root-username root --db-root-password <pw>
 
 EOF
 fi

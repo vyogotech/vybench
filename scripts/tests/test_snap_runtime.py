@@ -18,6 +18,7 @@ scripts/test-packaging-fast.sh.
 """
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -1111,7 +1112,7 @@ class InstallerTests(unittest.TestCase):
                 case "$1" in
                   list) [ -f "$S/installed" ] ;;
                   aliases) printf 'Command  Alias  Notes\\n'; cat "$S/aliases" 2>/dev/null; exit 0 ;;
-                  get) cat "$S/mode" 2>/dev/null || exit 1 ;;
+                  get) cat "$S/$3" 2>/dev/null || exit 1 ;;
                   *) echo "snap $*" >> {self.log!r} ;;
                 esac
             ''',
@@ -1231,6 +1232,442 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("unknown option", proc.stderr)
         self.assertEqual(calls, [])
+
+    def test_skip_datastores_on_fresh_install_purges_initial_datadirs(self):
+        proc, calls = self._run("--no-mariadb", "--no-redis", "--no-alias", "--no-group")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [
+            "sudo snap install vybench --channel=stable",
+            "sudo snap set vybench mariadb.provider=none redis.provider=none",
+            "sudo snap set vybench mariadb.purge=true",
+            "sudo snap set vybench redis.purge=true",
+        ])
+        self.assertIn("MariaDB=none  Redis=none", proc.stdout)
+        self.assertIn("services stay off", proc.stdout)
+
+    def test_external_db_and_redis_flags_imply_external_and_purge_fresh(self):
+        proc, calls = self._run(
+            "--db-host", "db.lan", "--db-port", "3307",
+            "--redis-url", "redis://cache.lan:6380",
+            "--no-alias", "--no-group",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [
+            "sudo snap install vybench --channel=stable",
+            "sudo snap set vybench mariadb.provider=external mariadb.host=db.lan "
+            "mariadb.port=3307 redis.provider=external redis.url=redis://cache.lan:6380",
+            "sudo snap set vybench mariadb.purge=true",
+            "sudo snap set vybench redis.purge=true",
+        ])
+        self.assertIn("External MariaDB:", proc.stdout)
+
+    def test_rerun_with_no_mariadb_on_existing_install_does_not_auto_purge(self):
+        self._set("installed", "")
+        proc, calls = self._run("--no-mariadb", "--no-alias", "--no-group")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, ["sudo snap set vybench mariadb.provider=none"])
+
+    def test_rejects_conflicting_or_bad_datastore_flags(self):
+        for bad_args in (
+            ("--mariadb", "bundled", "--db-host", "db.lan"),
+            ("--redis", "none", "--redis-url", "redis://x:6379"),
+            ("--mariadb", "postgres"),
+            ("--db-host", "bad host"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                proc, calls = self._run(*bad_args)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(calls, [])
+
+
+class DatastoreComponentTests(unittest.TestCase):
+    """End-to-end behavioural tests of MariaDB & Redis component modelling."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vybench-datastores-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.snap = os.path.join(self.tmp, "snap")
+        self.common = os.path.join(self.tmp, "common")
+        self.stubs = os.path.join(self.tmp, "stubs")
+        self.cfg_dir = os.path.join(self.tmp, "snapctl-cfg")
+        self.svc_state = os.path.join(self.tmp, "svc-state")
+        self.svc_log = os.path.join(self.tmp, "svc.log")
+        self.src_bench = os.path.join(self.snap, "opt", "frappe-bench")
+        self.live_bench = os.path.join(self.common, "bench")
+        for d in (
+            os.path.join(self.snap, "bin"),
+            os.path.join(self.snap, "config"),
+            os.path.join(self.snap, "hooks"),
+            os.path.join(self.snap, "lib", "python"),
+            os.path.join(self.snap, "lib", "vybench"),
+            os.path.join(self.src_bench, "apps", "frappe"),
+            os.path.join(self.src_bench, "env", "bin"),
+            os.path.join(self.src_bench, "sites", "assets"),
+            os.path.join(self.common, "mariadb"),
+            os.path.join(self.common, "redis"),
+            os.path.join(self.common, "run"),
+            self.stubs,
+            self.cfg_dir,
+            self.svc_state,
+        ):
+            os.makedirs(d, exist_ok=True)
+        for name in ("snap-common.sh", "bench-wrapper", "mariadb-wrapper", "redis-wrapper"):
+            shutil.copy(os.path.join(ROOT, "snap", "local", "bin", name),
+                        os.path.join(self.snap, "bin", name))
+        shutil.copy(os.path.join(ROOT, "snap", "hooks", "configure"),
+                    os.path.join(self.snap, "hooks", "configure"))
+        shutil.copy(os.path.join(ROOT, "snap", "local", "config", "common_site_config.json"),
+                    os.path.join(self.snap, "config", "common_site_config.json"))
+        shutil.copy(REVERT_PY, os.path.join(self.snap, "lib", "vybench", "revert_frappe_low_prio_patch.py"))
+        with open(os.path.join(self.src_bench, "sites", "apps.txt"), "w") as fh:
+            fh.write("frappe\n")
+        os.symlink(sys.executable, os.path.join(self.src_bench, "env", "bin", "python3.14"))
+        os.symlink(sys.executable, os.path.join(self.src_bench, "env", "bin", "python3"))
+        with open(os.path.join(self.src_bench, "env", "bin", "bench"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.src_bench, "env", "bin", "bench"), 0o755)
+
+        # Stateful snapctl stub: stores keys in self.cfg_dir and tracks service
+        # enabled/active state in self.svc_state.
+        snapctl_path = os.path.join(self.stubs, "snapctl")
+        with open(snapctl_path, "w") as fh:
+            fh.write(textwrap.dedent(f'''\
+                #!/bin/sh
+                CFG={self.cfg_dir!r}
+                SVC={self.svc_state!r}
+                LOG={self.svc_log!r}
+                cmd="$1"; shift
+                case "$cmd" in
+                  get)
+                    [ -f "$CFG/$1" ] && cat "$CFG/$1"
+                    ;;
+                  set)
+                    for kv in "$@"; do
+                      k="${{kv%%=*}}"; v="${{kv#*=}}"
+                      printf '%s' "$v" > "$CFG/$k"
+                    done
+                    ;;
+                  unset)
+                    for k in "$@"; do rm -f "$CFG/$k"; done
+                    ;;
+                  start|stop|restart)
+                    echo "$cmd $*" >> "$LOG"
+                    for a in "$@"; do
+                      case "$a" in -*) continue ;; esac
+                      if [ "$cmd" = "start" ]; then echo active > "$SVC/$a"
+                      elif [ "$cmd" = "stop" ]; then echo inactive > "$SVC/$a"
+                      fi
+                    done
+                    ;;
+                  services)
+                    printf 'Service          Startup  Current  Notes\\n'
+                    st="$(cat "$SVC/$1" 2>/dev/null || echo inactive)"
+                    printf '%-16s enabled  %-8s -\\n' "$1" "$st"
+                    ;;
+                esac
+            '''))
+        os.chmod(snapctl_path, 0o755)
+        # Stub chgrp so non-root test runs don't warn on snap_daemon group.
+        chgrp_path = os.path.join(self.stubs, "chgrp")
+        with open(chgrp_path, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(chgrp_path, 0o755)
+
+    def _set_cfg(self, **pairs):
+        for k, v in pairs.items():
+            p = os.path.join(self.cfg_dir, k)
+            if v is None:
+                if os.path.exists(p):
+                    os.unlink(p)
+            else:
+                with open(p, "w") as fh:
+                    fh.write(str(v))
+
+    def _get_cfg(self, key):
+        p = os.path.join(self.cfg_dir, key)
+        return _read(p) if os.path.exists(p) else None
+
+    def _set_svc(self, svc, state):
+        with open(os.path.join(self.svc_state, f"vybench.{svc}"), "w") as fh:
+            fh.write(state + "\n")
+
+    def _run_configure(self):
+        if os.path.exists(self.svc_log):
+            os.unlink(self.svc_log)
+        env = {
+            "PATH": self.stubs + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+            "SNAP": self.snap,
+            "SNAP_COMMON": self.common,
+            "SNAP_INSTANCE_NAME": "vybench",
+        }
+        proc = subprocess.run([os.path.join(self.snap, "hooks", "configure")],
+                              env=env, capture_output=True, text=True, timeout=30)
+        log = _read(self.svc_log).splitlines() if os.path.exists(self.svc_log) else []
+        return proc, log
+
+    def _bench_cfg(self):
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json")) as fh:
+            return json.load(fh)
+
+    def test_default_configure_enables_stack_and_preserves_upgrade_config(self):
+        # Pre-existing bench config from an older release (no vybench_datastores).
+        os.makedirs(os.path.join(self.live_bench, "sites"), exist_ok=True)
+        pre = {"db_host": "custom.local", "db_port": 3307, "root_password": "keep", "developer_mode": 0}
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            json.dump(pre, fh)
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("start --enable vybench.mariadb", log)
+        self.assertIn("start --enable vybench.redis", log)
+        self.assertIn("start --enable vybench.web", log)
+        # Existing upgrade config untouched under all-default settings.
+        self.assertEqual(self._bench_cfg(), pre)
+        # datastores.env written with 0640 permissions.
+        st = os.stat(os.path.join(self.common, "datastores.env"))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o640)
+
+    def test_dependency_model_none_disables_app_tier_except_postgres_without_mariadb(self):
+        self._set_cfg(**{"mariadb.provider": "none", "nginx": "true"})
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stop --disable vybench.mariadb", log)
+        self.assertIn("start --enable vybench.redis", log)
+        self.assertIn("stop --disable vybench.web", log)
+        self.assertIn("stop --disable vybench.worker", log)
+        self.assertIn("stop --disable vybench.nginx", log)
+        self.assertNotIn("start --enable vybench.web", log)
+
+        # A PostgreSQL bench does NOT depend on MariaDB, so APP runs when Redis is present.
+        cfg_path = os.path.join(self.live_bench, "sites", "common_site_config.json")
+        with open(cfg_path, "w") as fh:
+            json.dump({"db_type": "postgres", "db_host": "pg.lan", "db_port": 5432}, fh)
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stop --disable vybench.mariadb", log)
+        self.assertIn("start --enable vybench.web", log)
+        self.assertIn("start --enable vybench.nginx", log)
+        # Postgres db_* settings untouched.
+        self.assertEqual(self._bench_cfg()["db_host"], "pg.lan")
+        self.assertEqual(self._bench_cfg()["db_port"], 5432)
+
+        # Removing Redis stops APP even on a PostgreSQL bench.
+        self._set_cfg(**{"redis.provider": "none"})
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stop --disable vybench.redis", log)
+        self.assertIn("stop --disable vybench.web", log)
+
+    def test_external_switch_updates_config_recycles_workers_and_preserves_hand_edits(self):
+        # Seed bundled state + bundled root_password.
+        with open(os.path.join(self.common, "mariadb", "root_password"), "w") as fh:
+            fh.write("bundled-secret\n")
+        os.makedirs(os.path.join(self.live_bench, "sites"), exist_ok=True)
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            json.dump({
+                "db_host": "127.0.0.1", "db_port": 3306,
+                "db_socket": os.path.join(self.common, "run", "mysql.sock"),
+                "root_password": "bundled-secret",
+                "redis_cache": "redis://127.0.0.1:6379",
+                "redis_queue": "redis://127.0.0.1:6379",
+                "redis_socketio": "redis://127.0.0.1:6379",
+            }, fh)
+        self.assertEqual(self._run_configure()[0].returncode, 0)
+
+        # Switch both to external (separate cache & queue Redis URLs).
+        self._set_cfg(**{
+            "mariadb.provider": "external",
+            "mariadb.host": "db.internal",
+            "mariadb.port": "3307",
+            "redis.provider": "external",
+            "redis.cache-url": "redis://cache.internal:6379/0",
+            "redis.queue-url": "redis://queue.internal:6379/1",
+        })
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stop --disable vybench.mariadb", log)
+        self.assertIn("stop --disable vybench.redis", log)
+        self.assertIn("start --enable vybench.web", log)
+        self.assertIn("restart vybench.worker", log)
+        cfg = self._bench_cfg()
+        self.assertEqual(cfg["db_host"], "db.internal")
+        self.assertEqual(cfg["db_port"], 3307)
+        self.assertNotIn("db_socket", cfg)
+        self.assertNotIn("root_password", cfg)
+        self.assertEqual(cfg["redis_cache"], "redis://cache.internal:6379/0")
+        self.assertEqual(cfg["redis_queue"], "redis://queue.internal:6379/1")
+        self.assertEqual(cfg["redis_socketio"], "redis://queue.internal:6379/1")
+
+        # Hand-edit redis_cache & root_password; an unrelated configure must keep them.
+        cfg["redis_cache"] = "rediss://:pw@cache.internal:6380/0"
+        cfg["root_password"] = "ext-pw"
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            json.dump(cfg, fh)
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("restart vybench.worker", log)
+        self.assertEqual(self._bench_cfg()["redis_cache"], "rediss://:pw@cache.internal:6380/0")
+        self.assertEqual(self._bench_cfg()["root_password"], "ext-pw")
+
+        # Switch back to bundled: preserved datadir password & socket are restored.
+        self._set_cfg(**{"mariadb.provider": "bundled", "redis.provider": "bundled"})
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("start --enable vybench.mariadb", log)
+        self.assertIn("start --enable vybench.redis", log)
+        cfg2 = self._bench_cfg()
+        self.assertEqual(cfg2["db_host"], "127.0.0.1")
+        self.assertEqual(cfg2["db_port"], 3306)
+        self.assertEqual(cfg2["db_socket"], os.path.join(self.common, "run", "mysql.sock"))
+        self.assertEqual(cfg2["root_password"], "bundled-secret")
+        self.assertEqual(cfg2["redis_cache"], "redis://127.0.0.1:6379")
+
+    def test_validation_rejects_bad_datastore_settings_before_mutating(self):
+        cases = [
+            {"mariadb.provider": "sqlite"},
+            {"redis.provider": "memcached"},
+            {"mariadb.provider": "external", "mariadb.host": "bad host;rm"},
+            {"mariadb.provider": "external", "mariadb.port": "99999"},
+            {"mariadb.provider": "external", "mariadb.port": "0"},
+            {"redis.provider": "external", "redis.url": "http://bad:6379"},
+            {"mariadb.purge": "yes"},
+        ]
+        for bad in cases:
+            with self.subTest(bad=bad):
+                for p in os.listdir(self.cfg_dir):
+                    os.unlink(os.path.join(self.cfg_dir, p))
+                self._set_cfg(**bad)
+                proc, log = self._run_configure()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(log, [])
+                self.assertFalse(os.path.exists(os.path.join(self.common, "datastores.env")))
+
+    def test_purge_guards_and_execution(self):
+        mdb_dir = os.path.join(self.common, "mariadb")
+        redis_dir = os.path.join(self.common, "redis")
+        os.makedirs(os.path.join(mdb_dir, "mysql"))
+        os.makedirs(os.path.join(mdb_dir, "_site1db"))
+        open(os.path.join(mdb_dir, "root_password"), "w").close()
+        open(os.path.join(self.common, "run", "mysql.sock"), "w").close()
+        open(os.path.join(redis_dir, "dump.rdb"), "w").close()
+
+        # Refuses while bundled.
+        self._set_cfg(**{"mariadb.provider": "bundled", "mariadb.purge": "true"})
+        proc, _ = self._run_configure()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("mariadb.provider=none", proc.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(mdb_dir, "_site1db")))
+
+        # Refuses while service is still active.
+        self._set_svc("mariadb", "active")
+        self._set_cfg(**{"mariadb.provider": "none", "mariadb.purge": "true"})
+        proc, _ = self._run_configure()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("still running", proc.stderr)
+
+        # Stopped, but refuses plain purge=true when site DBs exist.
+        self._set_svc("mariadb", "inactive")
+        proc, _ = self._run_configure()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("_site1db", proc.stderr)
+        self.assertIn("mariadb.purge=force", proc.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(mdb_dir, "_site1db")))
+
+        # purge=force deletes everything and unsets mariadb.purge.
+        self._set_cfg(**{"mariadb.purge": "force"})
+        proc, _ = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(mdb_dir), [])
+        self.assertFalse(os.path.exists(os.path.join(self.common, "run", "mysql.sock")))
+        self.assertIsNone(self._get_cfg("mariadb.purge"))
+
+        # Plain purge=true succeeds when only system dirs exist.
+        os.makedirs(os.path.join(mdb_dir, "mysql"))
+        os.makedirs(os.path.join(mdb_dir, "performance_schema"))
+        self._set_cfg(**{"mariadb.purge": "true"})
+        proc, _ = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(mdb_dir), [])
+
+        # Redis purge: refuses while active, succeeds once stopped.
+        self._set_svc("redis", "active")
+        self._set_cfg(**{"redis.provider": "none", "redis.purge": "true"})
+        self.assertNotEqual(self._run_configure()[0].returncode, 0)
+        self._set_svc("redis", "inactive")
+        proc, _ = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(redis_dir), [])
+        self.assertIsNone(self._get_cfg("redis.purge"))
+
+    def test_datastore_wrappers_refuse_start_when_not_bundled(self):
+        with open(os.path.join(self.common, "datastores.env"), "w") as fh:
+            fh.write("VYBENCH_MARIADB=external\nVYBENCH_REDIS=none\n")
+        env = {
+            "PATH": self.stubs + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+            "SNAP": self.snap, "SNAP_COMMON": self.common, "SNAP_INSTANCE_NAME": "vybench",
+        }
+        p_mdb = subprocess.run([os.path.join(self.snap, "bin", "mariadb-wrapper")],
+                               env=env, capture_output=True, text=True)
+        self.assertNotEqual(p_mdb.returncode, 0)
+        self.assertIn("mariadb.provider is 'external'", p_mdb.stderr)
+        self.assertEqual(os.listdir(os.path.join(self.common, "mariadb")), [])
+
+        p_red = subprocess.run([os.path.join(self.snap, "bin", "redis-wrapper")],
+                               env=env, capture_output=True, text=True)
+        self.assertNotEqual(p_red.returncode, 0)
+        self.assertIn("redis.provider is 'none'", p_red.stderr)
+
+    def test_bench_wrapper_guards_remote_db_host_and_warns_on_none(self):
+        # Replace python3.14 in live_bench with a stub that prints MYSQL_UNIX_PORT.
+        for d in ("apps", "logs", "config/pids", "sites", "env/bin"):
+            os.makedirs(os.path.join(self.live_bench, d), exist_ok=True)
+        py = os.path.join(self.live_bench, "env", "bin", "python3.14")
+        with open(py, "w") as fh:
+            fh.write("#!/bin/sh\nprintenv MYSQL_UNIX_PORT || echo UNSET\n")
+        os.chmod(py, 0o755)
+        with open(os.path.join(self.live_bench, "env", "bin", "bench"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.live_bench, "env", "bin", "bench"), 0o755)
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            json.dump({"db_type": "mariadb"}, fh)
+
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SNAP": self.snap, "SNAP_COMMON": self.common, "SNAP_INSTANCE_NAME": "vybench",
+        }
+        bench_bin = os.path.join(self.snap, "bin", "bench-wrapper")
+
+        # Bundled MariaDB: remote --db-host is blocked instead of silently going local.
+        p = subprocess.run([bench_bin, "new-site", "a.localhost", "--db-host", "db.lan"],
+                           env=env, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("mariadb.provider=external mariadb.host=db.lan", p.stderr)
+
+        # Bundled MariaDB + explicit --db-type postgres: allowed, socket unset.
+        p = subprocess.run([bench_bin, "new-site", "pg.localhost", "--db-type", "postgres",
+                            "--db-host", "pg.lan"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "UNSET")
+
+        # External MariaDB: remote --db-host allowed, MYSQL_UNIX_PORT unset.
+        with open(os.path.join(self.common, "datastores.env"), "w") as fh:
+            fh.write("VYBENCH_MARIADB=external\nVYBENCH_DB_HOST=db.lan\nVYBENCH_REDIS=bundled\n")
+        p = subprocess.run([bench_bin, "new-site", "a.localhost", "--db-host", "db.lan"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "UNSET")
+
+        # provider=none: warns clearly on site commands, stays quiet on version.
+        with open(os.path.join(self.common, "datastores.env"), "w") as fh:
+            fh.write("VYBENCH_MARIADB=none\nVYBENCH_REDIS=none\n")
+        p = subprocess.run([bench_bin, "new-site", "a.localhost"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("no MariaDB is configured", p.stderr)
+        self.assertIn("no Redis is configured", p.stderr)
+
+        p_ver = subprocess.run([bench_bin, "version"], env=env, capture_output=True, text=True)
+        self.assertEqual(p_ver.returncode, 0)
+        self.assertNotIn("no MariaDB is configured", p_ver.stderr)
 
 
 if __name__ == "__main__":

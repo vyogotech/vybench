@@ -3,6 +3,15 @@ set -e
 
 . "$SNAP/bin/snap-common.sh"
 
+# The configure hook disables this service unless mariadb.provider=bundled;
+# this covers a manual `snap start`, which would otherwise initialise a datadir
+# (and take port 3306 from an external server on this host).
+if [ "$VYBENCH_MARIADB" != "bundled" ]; then
+  echo "$SNAP_NAME.mariadb: not starting: mariadb.provider is '$VYBENCH_MARIADB'." >&2
+  echo "Use the bundled server again with: sudo snap set $SNAP_NAME mariadb.provider=bundled" >&2
+  exit 1
+fi
+
 bootstrap_datastores
 
 # Ensure $SNAP_COMMON/bench/sites exists and is writable by snap_daemon before
@@ -85,6 +94,13 @@ if [ ! -d "$DATA_DIR/mysql" ]; then
   # password is not a secret from local users -- it is a large improvement on
   # the empty password it replaces, not a hardening boundary.
   echo "$ROOT_PW" > "$DATA_DIR/root_password"
+  # Re-check provider before modifying bench config: on a fresh install with
+  # --no-mariadb / --db-host, configure may have switched providers while
+  # mariadb-install-db was still running.
+  load_datastores
+  if [ "$VYBENCH_MARIADB" != "bundled" ]; then
+    exit 0
+  fi
   "$SNAP/opt/frappe-bench/env/bin/python3.14" - \
     "$SNAP_COMMON/bench/sites/common_site_config.json" "$ROOT_PW" "$SOCKET" \
     "$SNAP/config/common_site_config.json" <<'PYEOF'

@@ -48,6 +48,66 @@ bootstrap_common
 # snap: explain `snap set vybench mode=developer` instead of an EROFS traceback.
 require_writable_bench "$@" || exit 1
 
+# Datastores switched off (provider=none): say so before bench fails on a
+# connection error that names neither the setting nor the fix.
+case "${1:-}" in
+  --version|version|--help|-h|help|setup|src|find|pip|get-app|new-app|build|watch) ;;
+  *)
+    if [ "$VYBENCH_MARIADB" = "none" ]; then
+      case "$(_vb_active_db_type)" in
+        postgres|sqlite) ;;
+        *) echo "$SNAP_NAME: warning: no MariaDB is configured (mariadb.provider=none). Add one with:" >&2
+           echo "  sudo snap set $SNAP_NAME mariadb.provider=bundled" >&2
+           echo "  sudo snap set $SNAP_NAME mariadb.provider=external mariadb.host=<host> [mariadb.port=3306]" >&2 ;;
+      esac
+    fi
+    if [ "$VYBENCH_REDIS" = "none" ]; then
+      echo "$SNAP_NAME: warning: no Redis is configured (redis.provider=none). Add one with:" >&2
+      echo "  sudo snap set $SNAP_NAME redis.provider=bundled" >&2
+      echo "  sudo snap set $SNAP_NAME redis.provider=external redis.url=redis://<host>:6379" >&2
+    fi
+    ;;
+esac
+
+# `new-site --db-host <remote>` on a bench using the bundled MariaDB: the
+# bench-wide db_socket in common_site_config.json overrides a site's db_host
+# (frappe prefers the socket), so the site would silently land on the LOCAL
+# server. PostgreSQL sites are fine -- they never use the MariaDB socket.
+if [ "$VYBENCH_MARIADB" = "bundled" ]; then
+  _vb_prev="" _vb_host="" _vb_type=""
+  for _vb_arg in "$@"; do
+    case "$_vb_prev" in
+      --db-host) _vb_host="$_vb_arg" ;;
+      --db-type) _vb_type="$_vb_arg" ;;
+    esac
+    case "$_vb_arg" in
+      --db-host=*) _vb_host="${_vb_arg#*=}" ;;
+      --db-type=*) _vb_type="${_vb_arg#*=}" ;;
+    esac
+    _vb_prev="$_vb_arg"
+  done
+  # Without --db-type, frappe uses the bench's own db_type.
+  if [ -n "$_vb_host" ] && [ -z "$_vb_type" ]; then _vb_type="$(_vb_active_db_type)"; fi
+  case "$_vb_type" in
+    postgres|postgresql|sqlite) ;;
+    *)
+      case "$_vb_host" in
+        ""|127.0.0.1|localhost|::1) ;;
+        *)
+          cat >&2 <<EOF
+$SNAP_NAME: --db-host $_vb_host would be ignored: this bench uses the bundled
+MariaDB, whose socket takes precedence, so the site would be created on the
+local server instead. To use that server for this bench, switch providers:
+
+  sudo snap set $SNAP_NAME mariadb.provider=external mariadb.host=$_vb_host
+EOF
+          exit 1 ;;
+      esac
+      ;;
+  esac
+  unset _vb_prev _vb_host _vb_type _vb_arg
+fi
+
 # Run against LIVE_BENCH, always -- not only when the current directory does not
 # look like a bench. snap-common.sh already resolves LIVE_BENCH to the current
 # directory when that directory IS a bench, so this is a no-op in the ordinary

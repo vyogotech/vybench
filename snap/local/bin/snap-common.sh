@@ -131,11 +131,183 @@ try:
 except Exception:
     print("mariadb")' "$cfg" 2>/dev/null
 }
-if [ "$(_vb_active_db_type)" != "postgres" ]; then
-  export MYSQL_UNIX_PORT="${SNAP_COMMON:-}/run/mysql.sock"
-else
-  unset MYSQL_UNIX_PORT
-fi
+# Datastore components. MariaDB and Redis are each one of:
+#   bundled   the snap's own server (the default, and the only behaviour before
+#             these settings existed)
+#   external  a server run elsewhere (host package, another machine, managed
+#             service); the snap's own server stays off
+#   none      not set up (skipped at install) or removed; the app tier that
+#             depends on it stays off
+# Set with `snap set vybench mariadb.provider=... redis.provider=...`. The
+# configure hook validates the settings and is the ONLY writer of this file;
+# everything else reads it, because a non-root `bench` cannot `snapctl get`.
+# It is root-owned in $SNAP_COMMON (0755 root), so snap_daemon cannot alter it,
+# and it is parsed key by key rather than sourced: no code runs from it.
+DATASTORES_ENV="${SNAP_COMMON:-}/datastores.env"
+BUNDLED_DB_SOCKET="${SNAP_COMMON:-}/run/mysql.sock"
+BUNDLED_REDIS_URL="redis://127.0.0.1:6379"
+load_datastores() {
+  VYBENCH_MARIADB=bundled
+  VYBENCH_REDIS=bundled
+  VYBENCH_DB_HOST=""
+  VYBENCH_DB_PORT=""
+  VYBENCH_REDIS_CACHE_URL=""
+  VYBENCH_REDIS_QUEUE_URL=""
+  if [ -r "$DATASTORES_ENV" ]; then
+    local _k _v
+    while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+      case "$_k" in
+        VYBENCH_MARIADB|VYBENCH_REDIS|VYBENCH_DB_HOST|VYBENCH_DB_PORT|VYBENCH_REDIS_CACHE_URL|VYBENCH_REDIS_QUEUE_URL)
+          printf -v "$_k" '%s' "$_v" ;;
+      esac
+    done < "$DATASTORES_ENV"
+  fi
+  case "$VYBENCH_MARIADB" in bundled|external|none) ;; *) VYBENCH_MARIADB=bundled ;; esac
+  case "$VYBENCH_REDIS" in bundled|external|none) ;; *) VYBENCH_REDIS=bundled ;; esac
+  export VYBENCH_MARIADB VYBENCH_REDIS VYBENCH_DB_HOST VYBENCH_DB_PORT \
+         VYBENCH_REDIS_CACHE_URL VYBENCH_REDIS_QUEUE_URL
+}
+load_datastores
+
+# Export the bundled socket only when the bundled server is the one in use.
+# frappe prefers db_socket over db_host whenever both are set
+# (MariaDBDatabase.get_connection_settings), so leaking it into an external
+# setup would silently put every new site on the local server instead.
+_vb_set_mysql_unix_port() {
+  case "$(_vb_active_db_type)" in
+    postgres|sqlite) unset MYSQL_UNIX_PORT; return ;;
+  esac
+  if [ "$VYBENCH_MARIADB" = "bundled" ]; then
+    export MYSQL_UNIX_PORT="$BUNDLED_DB_SOCKET"
+  else
+    unset MYSQL_UNIX_PORT
+  fi
+}
+_vb_set_mysql_unix_port
+
+# Bring a bench's common_site_config.json in line with the datastore settings.
+#
+# Applied once per settings change per bench: the settings are fingerprinted
+# into the file (vybench_datastores), and nothing is rewritten while the
+# fingerprint matches -- so a later hand edit (say, a Redis password added with
+# `bench set-config -g redis_cache ...`) is left alone. A bench seen for the
+# first time under the all-default settings is adopted as-is, so upgrading from
+# a release without these settings never rewrites anyone's database config.
+#
+# Only db_* keys of MariaDB benches and the redis_* keys are touched;
+# PostgreSQL / SQLite benches keep their own db_* keys.
+sync_datastore_config() {
+  local B="${1:-$LIVE_BENCH}"
+  local cfg="$B/sites/common_site_config.json"
+  local py="$SNAP/opt/frappe-bench/env/bin/python3.14"
+  daemon_test -f "$cfg" || return 0
+  daemon_test -x "$py" || py="$BENCH_PY"
+  as_daemon "$py" - "$cfg" "$VYBENCH_MARIADB" "$VYBENCH_REDIS" \
+    "$VYBENCH_DB_HOST" "$VYBENCH_DB_PORT" \
+    "$VYBENCH_REDIS_CACHE_URL" "$VYBENCH_REDIS_QUEUE_URL" \
+    "$BUNDLED_DB_SOCKET" "${SNAP_COMMON:-}/mariadb/root_password" \
+    "$BUNDLED_REDIS_URL" <<'PYEOF' || true
+import json, os, sys
+(path, mariadb, redis, db_host, db_port, cache_url, queue_url,
+ sock, pw_file, bundled_redis) = sys.argv[1:11]
+
+with open(path) as fh:
+    cfg = json.load(fh)
+orig = dict(cfg)
+
+fp = f"mariadb={mariadb};db={db_host}:{db_port};redis={redis};cache={cache_url};queue={queue_url}"
+prev = cfg.get("vybench_datastores")
+prev_mariadb = None
+if prev:
+    prev_mariadb = dict(p.split("=", 1) for p in prev.split(";") if "=" in p).get("mariadb")
+default_fp = "mariadb=bundled;db=:;redis=bundled;cache=;queue="
+
+try:
+    with open(pw_file) as fh:
+        bundled_pw = fh.read().strip() or None
+except OSError:
+    bundled_pw = None
+
+is_mariadb = (cfg.get("db_type") or "mariadb") == "mariadb"
+
+if prev != fp and not (prev is None and fp == default_fp):
+    if is_mariadb:
+        if mariadb == "bundled":
+            cfg["db_host"] = "127.0.0.1"
+            cfg["db_port"] = 3306
+            cfg["db_socket"] = sock
+            if prev_mariadb not in (None, "bundled"):
+                if bundled_pw:
+                    cfg["root_password"] = bundled_pw
+                else:
+                    # Drop any external server password so the newly booted
+                    # bundled server's password is picked up below.
+                    cfg.pop("root_password", None)
+        elif mariadb == "external":
+            if cfg.get("db_socket") == sock:
+                del cfg["db_socket"]
+            cfg["db_host"] = db_host or "127.0.0.1"
+            cfg["db_port"] = int(db_port) if db_port else 3306
+            # The bundled server's root password is wrong for any other server;
+            # leaving it makes `bench new-site` fail authentication instead of
+            # asking for (or being given) the right one.
+            if bundled_pw and cfg.get("root_password") == bundled_pw:
+                del cfg["root_password"]
+        elif mariadb == "none":
+            if cfg.get("db_socket") == sock:
+                del cfg["db_socket"]
+            if bundled_pw and cfg.get("root_password") == bundled_pw:
+                del cfg["root_password"]
+    if redis == "bundled":
+        for key in ("redis_cache", "redis_queue", "redis_socketio"):
+            cfg[key] = bundled_redis
+    elif redis == "external":
+        cfg["redis_cache"] = cache_url or bundled_redis
+        q = queue_url or bundled_redis
+        cfg["redis_queue"] = q
+        cfg["redis_socketio"] = q
+    cfg["vybench_datastores"] = fp
+
+# Invariants that hold even when the fingerprint has not changed:
+# - when MariaDB is not bundled, never leave the bundled socket or bundled
+#   password behind (e.g. from a first-boot race before mariadb stopped);
+# - when MariaDB is bundled and (re)initialised after this bench was synced,
+#   hand bench the generated password so `bench new-site` does not prompt.
+if is_mariadb:
+    if mariadb == "bundled":
+        if bundled_pw and not cfg.get("root_password"):
+            cfg["root_password"] = bundled_pw
+    else:
+        if cfg.get("db_socket") == sock:
+            del cfg["db_socket"]
+        if bundled_pw and cfg.get("root_password") == bundled_pw:
+            del cfg["root_password"]
+
+if cfg != orig:
+    st = os.stat(path)
+    if st.st_uid != os.geteuid():
+        # Not ours (a snap_daemon group member running bench): rewrite in place.
+        # os.replace would leave a file owned by this user's primary group,
+        # which the snap_daemon services could then no longer read.
+        with open(path, "r+") as fh:
+            fh.seek(0)
+            json.dump(cfg, fh, indent=1)
+            fh.truncate()
+    else:
+        tmp = f"{path}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w") as fh:
+                json.dump(cfg, fh, indent=1)
+            os.chmod(tmp, st.st_mode & 0o7777)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+PYEOF
+}
 
 # The bench baked into $SNAP has its own sites/common_site_config.json left over
 # from `bench init`, carrying bench's DEFAULT ports (redis_queue 11000,
@@ -300,6 +472,9 @@ bootstrap_common() {
   as_daemon chmod -R ug+rwX,o-rwx $shared 2>/dev/null || true
   # shellcheck disable=SC2086
   as_daemon find $shared -type d -exec chmod g+s {} + 2>/dev/null || true
+
+  # Point this bench at the configured MariaDB/Redis (bundled or external).
+  sync_datastore_config "$LIVE_BENCH"
 }
 
 # Repair a materialised bench's env/, sites/, Procfile and apps/frappe git status.

@@ -6,14 +6,28 @@
 #   snap set vybench nginx=true        # opt-in reverse proxy (production only)
 #   snap set vybench nginx-port=8080
 #   snap set vybench bind=0.0.0.0      # expose the web port on the LAN
+#
+# Datastores -- each of MariaDB and Redis is a component with a provider:
+#
+#   snap set vybench mariadb.provider=bundled    # the snap's own server (default)
+#   snap set vybench mariadb.provider=external mariadb.host=db.lan mariadb.port=3306
+#   snap set vybench mariadb.provider=none       # skip / remove; data is kept
+#   snap set vybench mariadb.purge=true          # then delete the bundled data
+#
+#   snap set vybench redis.provider=bundled|external|none
+#   snap set vybench redis.url=redis://cache.lan:6379          # cache + queue
+#   snap set vybench redis.cache-url=... redis.queue-url=...   # or separately
+#   snap set vybench redis.purge=true
+#
+# The app tier (web, workers, scheduler, socketio, nginx) depends on a database
+# and on Redis, so it stays off while either one has provider=none. A
+# PostgreSQL or SQLite bench does not need MariaDB at all.
 set -e
 
 SNAP_NAME="${SNAP_INSTANCE_NAME:-vybench}"
 
 # Resolves LIVE_BENCH, the active bench, which the mode change applies to.
 . "$SNAP/bin/snap-common.sh"
-
-INFRA="mariadb redis"
 
 # The managed application tier. In developer mode these stay off: a developer
 # bench runs `bench serve` (or `bench start`) by hand, in the foreground, so
@@ -35,7 +49,120 @@ snapctl set mode="$MODE"
 enable_svc()  { for s in $1; do snapctl start --enable "$SNAP_NAME.$s" 2>/dev/null || true; done; }
 disable_svc() { for s in $1; do snapctl stop --disable "$SNAP_NAME.$s" 2>/dev/null || true; done; }
 
-enable_svc "$INFRA"
+# ------------------------------------------------------------- datastores --
+# A failing configure hook makes snapd reject the whole `snap set` and keep the
+# previous settings, so every check below fails BEFORE anything is changed.
+opt() { snapctl get "$1" 2>/dev/null || true; }
+fail() { echo "$*" >&2; exit 1; }
+
+MARIADB=$(opt mariadb.provider); [ -n "$MARIADB" ] || MARIADB=bundled
+REDIS=$(opt redis.provider);     [ -n "$REDIS" ]   || REDIS=bundled
+for pair in "mariadb:$MARIADB" "redis:$REDIS"; do
+  case "${pair#*:}" in
+    bundled|external|none) ;;
+    *) fail "invalid ${pair%%:*}.provider '${pair#*:}': expected 'bundled', 'external' or 'none'" ;;
+  esac
+done
+
+DB_HOST=$(opt mariadb.host)
+DB_PORT=$(opt mariadb.port)
+REDIS_URL=$(opt redis.url)
+REDIS_CACHE_URL=$(opt redis.cache-url); [ -n "$REDIS_CACHE_URL" ] || REDIS_CACHE_URL="$REDIS_URL"
+REDIS_QUEUE_URL=$(opt redis.queue-url); [ -n "$REDIS_QUEUE_URL" ] || REDIS_QUEUE_URL="$REDIS_URL"
+
+# Values end up in a key=value file and a JSON config, so allow only what a
+# hostname / port / redis URL can contain -- no whitespace, quotes or newlines.
+if [ -n "$DB_HOST" ] && ! printf '%s' "$DB_HOST" | grep -Eq '^[A-Za-z0-9._:-]+$|^\[[0-9A-Fa-f:.]+\]$'; then
+  fail "invalid mariadb.host '$DB_HOST': expected a hostname or IP address"
+fi
+if [ -n "$DB_PORT" ] && { ! printf '%s' "$DB_PORT" | grep -Eq '^[0-9]{1,5}$' || [ "$DB_PORT" -lt 1 ] || [ "$DB_PORT" -gt 65535 ]; }; then
+  fail "invalid mariadb.port '$DB_PORT': expected 1-65535"
+fi
+for url in "$REDIS_CACHE_URL" "$REDIS_QUEUE_URL"; do
+  if [ -n "$url" ] && ! printf '%s' "$url" | grep -Eq '^(redis|rediss|unix)://[A-Za-z0-9._~:@%/+?&=,-]+$'; then
+    fail "invalid redis URL '$url': expected redis://host:port[/db] (or rediss://, unix://)"
+  fi
+done
+
+# The datastore files belong to snap_daemon; root has no DAC override here.
+datadir_in_use() {  # $1 = mariadb|redis: is its bundled server still running?
+  snapctl services "$SNAP_NAME.$1" 2>/dev/null | awk 'NR == 2 { print $3 }' | grep -qx active
+}
+
+PURGE_MARIADB=$(opt mariadb.purge)
+PURGE_REDIS=$(opt redis.purge)
+case "$PURGE_MARIADB" in ""|false|true|force) ;; *) fail "invalid mariadb.purge '$PURGE_MARIADB': expected 'true' or 'force'" ;; esac
+case "$PURGE_REDIS" in ""|false|true|force) ;; *) fail "invalid redis.purge '$PURGE_REDIS': expected 'true'" ;; esac
+
+if [ "$PURGE_MARIADB" = "true" ] || [ "$PURGE_MARIADB" = "force" ]; then
+  [ "$MARIADB" != "bundled" ] || fail "mariadb.purge deletes the bundled MariaDB's data, which mariadb.provider=bundled is using.
+Switch it off first:  snap set $SNAP_NAME mariadb.provider=none   (or =external)"
+  datadir_in_use mariadb && fail "the bundled MariaDB is still running. snapd stops it once the provider change
+has been applied, so purge in a second command:
+  snap set $SNAP_NAME mariadb.provider=none
+  snap set $SNAP_NAME mariadb.purge=true"
+  if [ "$PURGE_MARIADB" != "force" ]; then
+    # Every database is a directory in the datadir; the rest are MariaDB's own.
+    USER_DBS=$(as_daemon find "$SNAP_COMMON/mariadb" -mindepth 1 -maxdepth 1 -type d \
+      ! -name mysql ! -name performance_schema ! -name sys ! -name test \
+      -printf '%f ' 2>/dev/null || true)
+    [ -z "$USER_DBS" ] || fail "the bundled MariaDB still holds site databases: $USER_DBS
+Back them up first (bench --site <site> backup), then delete them with:
+  snap set $SNAP_NAME mariadb.purge=force"
+  fi
+fi
+if [ "$PURGE_REDIS" = "true" ] || [ "$PURGE_REDIS" = "force" ]; then
+  [ "$REDIS" != "bundled" ] || fail "redis.purge deletes the bundled Redis's data; switch it off first:  snap set $SNAP_NAME redis.provider=none"
+  datadir_in_use redis && fail "the bundled Redis is still running; purge in a second command:
+  snap set $SNAP_NAME redis.provider=none
+  snap set $SNAP_NAME redis.purge=true"
+fi
+
+# Everything is valid: apply.
+snapctl set mariadb.provider="$MARIADB" redis.provider="$REDIS"
+
+OLD_DATASTORES=$(cat "$DATASTORES_ENV" 2>/dev/null || true)
+TMP_ENV="$DATASTORES_ENV.tmp.$$"
+{
+  echo "VYBENCH_MARIADB=$MARIADB"
+  echo "VYBENCH_REDIS=$REDIS"
+  if [ "$MARIADB" = "external" ]; then
+    echo "VYBENCH_DB_HOST=$DB_HOST"
+    echo "VYBENCH_DB_PORT=$DB_PORT"
+  fi
+  if [ "$REDIS" = "external" ]; then
+    echo "VYBENCH_REDIS_CACHE_URL=$REDIS_CACHE_URL"
+    echo "VYBENCH_REDIS_QUEUE_URL=$REDIS_QUEUE_URL"
+  fi
+} > "$TMP_ENV"
+# Readable by the snap_daemon group (services, and the developers in it) only:
+# a redis URL may carry a password.
+chgrp "$DAEMON_USER" "$TMP_ENV" 2>/dev/null || true
+chmod 0640 "$TMP_ENV"
+mv -f "$TMP_ENV" "$DATASTORES_ENV"
+load_datastores
+
+if [ "$PURGE_MARIADB" = "true" ] || [ "$PURGE_MARIADB" = "force" ]; then
+  as_daemon find "$SNAP_COMMON/mariadb" -mindepth 1 -delete 2>/dev/null || true
+  as_daemon rm -f "$BUNDLED_DB_SOCKET" 2>/dev/null || true
+  snapctl unset mariadb.purge 2>/dev/null || snapctl set mariadb.purge=false
+fi
+if [ "$PURGE_REDIS" = "true" ] || [ "$PURGE_REDIS" = "force" ]; then
+  as_daemon find "$SNAP_COMMON/redis" -mindepth 1 -delete 2>/dev/null || true
+  snapctl unset redis.purge 2>/dev/null || snapctl set redis.purge=false
+fi
+
+if [ "$MARIADB" = "bundled" ]; then enable_svc mariadb; else disable_svc mariadb; fi
+if [ "$REDIS" = "bundled" ]; then enable_svc redis; else disable_svc redis; fi
+
+# Can the app tier run? It needs a database for the active bench's engine and
+# a Redis. PostgreSQL is always external; SQLite needs no server.
+DEPS_MISSING=""
+case "$(_vb_active_db_type)" in
+  postgres|sqlite) ;;
+  *) [ "$MARIADB" != "none" ] || DEPS_MISSING="MariaDB" ;;
+esac
+[ "$REDIS" != "none" ] || DEPS_MISSING="${DEPS_MISSING:+$DEPS_MISSING and }Redis"
 
 if [ "$MODE" = "developer" ]; then
   disable_svc "$APP"
@@ -51,7 +178,17 @@ else
   if daemon_test -d "$LIVE_BENCH/env" && ! daemon_test -L "$LIVE_BENCH/env"; then
     repair_materialised_env "$LIVE_BENCH"
   fi
-  enable_svc "$APP"
+  if [ -z "$DEPS_MISSING" ]; then
+    enable_svc "$APP"
+    # Long-lived workers hold their database/Redis connections: recycle them
+    # when the endpoints change, not on every unrelated `snap set` or first install.
+    if [ -n "$OLD_DATASTORES" ] && [ "$OLD_DATASTORES" != "$(cat "$DATASTORES_ENV" 2>/dev/null || true)" ]; then
+      for s in $APP; do snapctl restart "$SNAP_NAME.$s" 2>/dev/null || true; done
+    fi
+  else
+    # Nothing to serve without its datastores; `bench` and `snap logs` say why.
+    disable_svc "$APP"
+  fi
 fi
 
 # developer_mode drives frappe itself: no asset caching, verbose errors, hooks
@@ -90,9 +227,10 @@ else
   disable_svc "watch"
 fi
 
-# Optional reverse proxy, production only.
+# Optional reverse proxy, production only, and only in front of a web tier
+# that can actually run.
 NGINX=$(snapctl get nginx 2>/dev/null || true)
-if [ "$MODE" = "production" ] && [ "$NGINX" = "true" ]; then
+if [ "$MODE" = "production" ] && [ "$NGINX" = "true" ] && [ -z "$DEPS_MISSING" ]; then
   enable_svc "nginx"
   snapctl restart "$SNAP_NAME.nginx" 2>/dev/null || true
 else
@@ -101,6 +239,6 @@ fi
 
 # Recycle the web daemon so a mode/bind change takes effect. Guarded: this hook
 # also runs during the initial install, before the service exists.
-if [ "$MODE" = "production" ]; then
+if [ "$MODE" = "production" ] && [ -z "$DEPS_MISSING" ]; then
   snapctl restart "$SNAP_NAME.web" 2>/dev/null || true
 fi

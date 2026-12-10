@@ -245,6 +245,35 @@ if [ "$HTTP_OK" != true ]; then
   exit 1
 fi
 
+echo "=== Testing datastore component lifecycle (remove, purge guard, add back) ==="
+sudo snap set "$SNAP_NAME" mariadb.provider=none
+if sudo snap services "$SNAP_NAME.mariadb" | awk 'NR==2{print $3}' | grep -qx active; then
+  echo "::error::vybench.mariadb still active after mariadb.provider=none"
+  exit 1
+fi
+if sudo snap services "$SNAP_NAME.web" | awk 'NR==2{print $3}' | grep -qx active; then
+  echo "::error::vybench.web still active while mariadb.provider=none"
+  exit 1
+fi
+if sudo snap set "$SNAP_NAME" mariadb.purge=true 2>/dev/null; then
+  echo "::error::mariadb.purge=true should refuse while site database exists"
+  exit 1
+fi
+sudo snap set "$SNAP_NAME" mariadb.provider=bundled
+HTTP_BACK=false
+for _ in $(seq 1 15); do
+  if curl -sSf -H "Host: test.localhost" http://127.0.0.1:8000/ >/dev/null; then
+    HTTP_BACK=true
+    break
+  fi
+  sleep 2
+done
+if [ "$HTTP_BACK" != true ]; then
+  echo "::error::HTTP endpoint did not recover after re-enabling bundled MariaDB"
+  sudo snap logs -n 50 "$SNAP_NAME.mariadb" "$SNAP_NAME.web" || true
+  exit 1
+fi
+
 echo "=== Testing snap removal (uninstall) ==="
 sudo snap remove --purge "$SNAP_NAME"
 
