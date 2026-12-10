@@ -166,6 +166,17 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
       ERRORS=$((ERRORS + 1))
     fi
   done
+  if grep -q '^compression: lzo' "$TARGET"; then
+    echo " [PASS] LZO compression enabled for fast packing & cold start"
+  else
+    echo " [WARN] compression: lzo not set (default xz slows pack by ~5-10 min)"
+  fi
+  if grep -q -- '--bind 127.0.0.1' "$SNAP_LOCAL/bin/redis-wrapper" 2>/dev/null; then
+    echo " [PASS] redis-wrapper binds strictly to 127.0.0.1"
+  else
+    echo " [FAIL] redis-wrapper must bind strictly to 127.0.0.1"
+    ERRORS=$((ERRORS + 1))
+  fi
   if [ -n "$(find "$SNAP_LOCAL" -type d -name '__pycache__' 2>/dev/null || true)" ]; then
     echo " [FAIL] __pycache__ directory found under $SNAP_LOCAL"
     ERRORS=$((ERRORS + 1))
@@ -265,7 +276,7 @@ if [ -d "$TARGET" ]; then
         ERRORS=$((ERRORS + 1))
       fi
     done
-    for f in usr/bin/psql usr/bin/pg_dump usr/bin/sqlite3 usr/bin/less usr/include/python3.14/Python.h opt/frappe-bench/Procfile; do
+    for f in usr/bin/psql usr/bin/pg_dump usr/bin/sqlite3 usr/bin/less usr/include/python3.14/Python.h usr/include/python3.14/pyconfig.h opt/frappe-bench/Procfile; do
       if [ -f "$TARGET/$f" ]; then
         echo " [PASS] $f present in snap payload"
       else

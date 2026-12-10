@@ -546,8 +546,10 @@ class WiringTests(unittest.TestCase):
     def test_snapcraft_daemon_reliability_and_socket_isolation(self):
         sc = _read(SNAPCRAFT)
         self.assertNotIn("MYSQL_UNIX_PORT:", sc)
+        self.assertIn("compression: lzo", sc)
         self.assertIn("after: [mariadb, redis]", sc)
         self.assertIn("restart-delay: 5s", sc)
+        self.assertIn("pyconfig.h", sc)
 
 
 class ClientIsolationTests(unittest.TestCase):

@@ -346,9 +346,8 @@ func TestCoreHealthAndOps(t *testing.T) {
 	// StartDatabaseSteps
 	sup := NewSupervisor()
 	sup.platform = PlatformSnap
-	stepsSnap, err := sup.StartDatabaseSteps(bench, "postgres")
-	if err != nil || len(stepsSnap) == 0 {
-		t.Errorf("StartDatabaseSteps failed for Snap postgres: %v", err)
+	if _, err := sup.StartDatabaseSteps(bench, "postgres"); err == nil {
+		t.Errorf("StartDatabaseSteps should report PostgreSQL is external on Snap")
 	}
 
 	sup.platform = PlatformNative

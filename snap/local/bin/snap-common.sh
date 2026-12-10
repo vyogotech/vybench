@@ -106,7 +106,7 @@ export PKG_CONFIG_PATH="$SNAP/usr/lib/x86_64-linux-gnu/pkgconfig:$SNAP/usr/lib/a
 export MYSQLCLIENT_CFLAGS="-I$SNAP/usr/include/mariadb -I$SNAP/usr/include/mariadb/mysql"
 export MYSQLCLIENT_LDFLAGS="-L$SNAP/usr/lib/x86_64-linux-gnu -L$SNAP/usr/lib/aarch64-linux-gnu -lmariadb"
 [ -x "$SNAP/usr/bin/mariadb_config" ] && export MYSQL_CONFIG="$SNAP/usr/bin/mariadb_config"
-export CPATH="$SNAP/usr/include/python3.14:$SNAP/usr/include/x86_64-linux-gnu:$SNAP/usr/include/aarch64-linux-gnu:$SNAP/usr/include${CPATH:+:$CPATH}"
+export CPATH="$SNAP/usr/include/python3.14:$SNAP/usr/include/x86_64-linux-gnu/python3.14:$SNAP/usr/include/aarch64-linux-gnu/python3.14:$SNAP/usr/include/x86_64-linux-gnu:$SNAP/usr/include/aarch64-linux-gnu:$SNAP/usr/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$SNAP/usr/lib/x86_64-linux-gnu:$SNAP/usr/lib/aarch64-linux-gnu:$SNAP/usr/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 # The socket lives OUTSIDE the data directory on purpose. The datadir holds the

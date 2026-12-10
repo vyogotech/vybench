@@ -18,6 +18,9 @@ base: core24
 # it: every writable path is under $SNAP_COMMON, privileges are dropped to the
 # snapd-managed snap_daemon account, and configuration goes through snapctl.
 confinement: strict
+# LZO cuts packing from ~5-10 min (xz) to ~30s and speeds up cold startup of
+# bench/gunicorn/mariadbd on this ~1 GB payload, at ~20-30% larger download.
+compression: lzo
 
 # snapd creates this system account at install time on every distribution, giving
 # the daemons a portable non-root identity. Nothing in this snap runs as root:
@@ -310,10 +313,10 @@ parts:
       if [ -n "$PG_BIN_DIR" ]; then
         PG_VER=$(basename "$(dirname "$PG_BIN_DIR")")
         mkdir -p "$SNAPCRAFT_PART_INSTALL/usr/bin"
-        for b in psql pg_dump pg_dumpall pg_restore pg_isready createdb dropdb; do
-          if [ -f "$PG_BIN_DIR/$b" ]; then
-            ln -sfn "../lib/postgresql/$PG_VER/bin/$b" "$SNAPCRAFT_PART_INSTALL/usr/bin/$b"
-          fi
+        for bin in "$PG_BIN_DIR"/*; do
+          [ -f "$bin" ] || continue
+          b=$(basename "$bin")
+          ln -sfn "../lib/postgresql/$PG_VER/bin/$b" "$SNAPCRAFT_PART_INSTALL/usr/bin/$b"
         done
       fi
       test -e "$SNAPCRAFT_PART_INSTALL/usr/bin/psql" \
@@ -448,11 +451,18 @@ parts:
       "
 
       # --- Bundle Python 3.14, C headers, and fix virtualenv symlinks ---
-      mkdir -p $SNAPCRAFT_PART_INSTALL/usr/bin $SNAPCRAFT_PART_INSTALL/usr/lib $SNAPCRAFT_PART_INSTALL/usr/include
-      cp -a /usr/bin/python3.14* $SNAPCRAFT_PART_INSTALL/usr/bin/
-      cp -a /usr/lib/python3.14 $SNAPCRAFT_PART_INSTALL/usr/lib/
-      cp -a /usr/include/python3.14 $SNAPCRAFT_PART_INSTALL/usr/include/
-      chmod -R a+rX $SNAPCRAFT_PART_INSTALL/usr/include
+      mkdir -p "$SNAPCRAFT_PART_INSTALL/usr/bin" "$SNAPCRAFT_PART_INSTALL/usr/lib" \
+        "$SNAPCRAFT_PART_INSTALL/usr/include/$ARCH_TRIPLET"
+      cp -a /usr/bin/python3.14* "$SNAPCRAFT_PART_INSTALL/usr/bin/"
+      cp -a /usr/lib/python3.14 "$SNAPCRAFT_PART_INSTALL/usr/lib/"
+      cp -a /usr/include/python3.14 "$SNAPCRAFT_PART_INSTALL/usr/include/"
+      if [ -d "/usr/include/$ARCH_TRIPLET/python3.14" ]; then
+        cp -a "/usr/include/$ARCH_TRIPLET/python3.14" "$SNAPCRAFT_PART_INSTALL/usr/include/$ARCH_TRIPLET/"
+      fi
+      chmod -R a+rX "$SNAPCRAFT_PART_INSTALL/usr/include"
+      test -e "$SNAPCRAFT_PART_INSTALL/usr/include/python3.14/Python.h" \
+        && test -e "$SNAPCRAFT_PART_INSTALL/usr/include/python3.14/pyconfig.h" \
+        || { echo "FATAL: python3.14 headers (Python.h/pyconfig.h) missing or dangling"; exit 1; }
 
       VENV_BIN=$SNAPCRAFT_PART_INSTALL/opt/frappe-bench/env/bin
       rm -f $VENV_BIN/python3.14 $VENV_BIN/python $VENV_BIN/python3
