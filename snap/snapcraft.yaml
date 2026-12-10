@@ -435,8 +435,13 @@ parts:
         # Load the psutil confinement shim (snap/local/lib/python) even when
         # PYTHONPATH is cleared. The `import` line loads it directly, so this
         # does not depend on our sitecustomize.py winning the module search.
+        # It is a no-op when the shim is absent (e.g. after `snap revert` to a
+        # revision without it): a bare `import` would print a traceback on
+        # every interpreter start. Keep in sync with snap-common.sh.
         # materialise_bench rewrites this file for developer-mode benches.
-        printf '/snap/vybench/current/lib/python\nimport _vybench_snap_shim\n' > "$SITE_PACKAGES/_vybench_snap.pth"
+        printf '%s\n%s\n' /snap/vybench/current/lib/python \
+          'import importlib.util as _u; _u.find_spec("_vybench_snap_shim") and __import__("_vybench_snap_shim")' \
+          > "$SITE_PACKAGES/_vybench_snap.pth"
       fi
 
       # --- Replace the build-time common_site_config.json ---

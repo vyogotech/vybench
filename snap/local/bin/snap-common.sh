@@ -396,10 +396,14 @@ PYEOF
     # sys.path so interpreters started with PYTHONPATH cleared still load the
     # psutil nice/ionice confinement shim without touching apps/frappe. Line 1
     # adds the directory; line 2 imports the shim directly, which does not
-    # depend on our sitecustomize.py winning the module search. Written to a
-    # temp file and renamed so a half-written .pth can never be left behind.
-    if ! as_daemon bash -c 'printf "%s\nimport _vybench_snap_shim\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' \
-         bash "$SNAP_STABLE/lib/python" "$SP/_vybench_snap.pth"; then
+    # depend on our sitecustomize.py winning the module search, and is a no-op
+    # when the shim is absent -- this file survives `snap revert` to a revision
+    # without it, where a bare `import` would print a traceback on every
+    # interpreter start. Keep in sync with snapcraft.yaml. Written to a temp
+    # file and renamed so a half-written .pth can never be left behind.
+    local pth_import='import importlib.util as _u; _u.find_spec("_vybench_snap_shim") and __import__("_vybench_snap_shim")'
+    if ! as_daemon bash -c 'printf "%s\n%s\n" "$1" "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"' \
+         bash "$SNAP_STABLE/lib/python" "$pth_import" "$SP/_vybench_snap.pth"; then
       echo "WARNING: could not write $SP/_vybench_snap.pth; the psutil confinement shim" \
            "will only load when PYTHONPATH includes $SNAP_STABLE/lib/python" >&2
     fi

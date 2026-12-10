@@ -36,6 +36,10 @@ SNAP_WRAPPER = os.path.join(ROOT, "snap", "local", "bin", "mariadb-wrapper")
 BREW_WRAPPER = os.path.join(ROOT, "brew", "libexec", "vybench-mariadb-wrapper")
 SNAPCRAFT = os.path.join(ROOT, "snap", "snapcraft.yaml")
 SNAP_COMMON = os.path.join(ROOT, "snap", "local", "bin", "snap-common.sh")
+# The import line both snapcraft.yaml and snap-common.sh write into
+# _vybench_snap.pth. Tolerant of the shim being absent (snap revert).
+PTH_IMPORT = ('import importlib.util as _u; _u.find_spec("_vybench_snap_shim") '
+              'and __import__("_vybench_snap_shim")')
 
 
 def _load(path, name):
@@ -146,7 +150,7 @@ class ShimTests(unittest.TestCase):
         site_dir = os.path.join(self.tmp, "site-packages")
         os.makedirs(site_dir)
         with open(os.path.join(site_dir, "_vybench_snap.pth"), "w") as fh:
-            fh.write(f"{SHIM_DIR}\nimport _vybench_snap_shim\n")
+            fh.write(f"{SHIM_DIR}\n{PTH_IMPORT}\n")
         # -S defers site processing so we can run it on our own directory,
         # exactly as site.main() does for a venv's site-packages.
         code = (
@@ -196,6 +200,55 @@ class ShimTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), "alive")
         self.assertEqual(proc.stderr, "")
+
+    def test_pth_silent_after_snap_revert(self):
+        """.pth left behind after `snap revert` to a revision without the shim.
+
+        The materialised venv keeps _vybench_snap.pth, but /snap/<name>/current
+        then points at a revision with no lib/python. A bare `import` line
+        would print a traceback on every interpreter start.
+        """
+        site_dir = os.path.join(self.tmp, "site-packages")
+        os.makedirs(site_dir)
+        with open(os.path.join(site_dir, "_vybench_snap.pth"), "w") as fh:
+            fh.write(f"{os.path.join(self.tmp, 'gone', 'lib', 'python')}\n{PTH_IMPORT}\n")
+        code = (f"import site; site.addsitedir({site_dir!r})\n"
+                "import sys; assert '_vybench_snap_shim' not in sys.modules\n"
+                "print('alive')\n")
+        proc = self._run(["-I", "-S"], _clean_env(), code)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "alive")
+        self.assertEqual(proc.stderr, "")
+
+    def test_shadowed_sitecustomize_still_runs(self):
+        """A bench's own sitecustomize keeps working with ours first on the path."""
+        user = os.path.join(self.tmp, "user-site")
+        os.makedirs(user)
+        with open(os.path.join(user, "sitecustomize.py"), "w") as fh:
+            fh.write("import builtins\nbuiltins._USER_SITECUSTOMIZE_RAN = True\n")
+        env = _clean_env(PYTHONPATH=os.pathsep.join([SHIM_DIR, user, self.fake]))
+        code = ("import builtins, sys\n"
+                "assert getattr(builtins, '_USER_SITECUSTOMIZE_RAN', False), 'user sitecustomize skipped'\n"
+                "assert '_vybench_snap_shim' in sys.modules\n"
+                "import psutil; assert psutil.Process().nice(19) is None\n"
+                "print('OK')\n")
+        proc = self._run([], env, code)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_broken_user_sitecustomize_reported_as_before(self):
+        """Errors in a user's sitecustomize surface as Python always reported them."""
+        user = os.path.join(self.tmp, "user-site")
+        os.makedirs(user)
+        with open(os.path.join(user, "sitecustomize.py"), "w") as fh:
+            fh.write("raise RuntimeError('user sitecustomize is broken')\n")
+        baseline = self._run([], _clean_env(PYTHONPATH=user), "print('alive')")
+        ours = self._run([], _clean_env(PYTHONPATH=os.pathsep.join([SHIM_DIR, user])),
+                         "import sys; assert '_vybench_snap_shim' in sys.modules; print('alive')")
+        for proc in (baseline, ours):
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "alive")
+            self.assertIn("user sitecustomize is broken", proc.stderr)
 
     @unittest.skipUnless(_have_real_psutil(), "real psutil not installed")
     @unittest.skipIf(os.geteuid() == 0, "root may raise priority; no EPERM to provoke")
@@ -448,8 +501,10 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(sh_line.split(":")[0], "$SNAP/lib/python")
 
     def test_pth_imports_shim(self):
-        self.assertIn(r"/snap/vybench/current/lib/python\nimport _vybench_snap_shim\n", _read(SNAPCRAFT))
-        self.assertIn(r'printf "%s\nimport _vybench_snap_shim\n"', _read(SNAP_COMMON))
+        # Both writers must emit the exact same, revert-tolerant import line.
+        self.assertIn(f"'{PTH_IMPORT}'", _read(SNAPCRAFT))
+        self.assertIn(f"local pth_import='{PTH_IMPORT}'", _read(SNAP_COMMON))
+        self.assertNotRegex(_read(SNAPCRAFT) + _read(SNAP_COMMON), r"\\nimport _vybench_snap_shim\\n")
 
     def test_snap_common_uses_helper_and_never_patches_frappe(self):
         text = _read(SNAP_COMMON)

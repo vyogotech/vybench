@@ -118,10 +118,10 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
       ERRORS=$((ERRORS + 1))
     fi
   done
-  if grep -qF 'import _vybench_snap_shim' "$TARGET"; then
+  if grep -qF '__import__("_vybench_snap_shim")' "$TARGET"; then
     echo " [PASS] build-time _vybench_snap.pth imports the shim"
   else
-    echo " [FAIL] snapcraft.yaml does not write 'import _vybench_snap_shim' into _vybench_snap.pth"
+    echo " [FAIL] snapcraft.yaml does not write the shim import line into _vybench_snap.pth"
     ERRORS=$((ERRORS + 1))
   fi
 
@@ -219,7 +219,7 @@ if [ -d "$TARGET" ]; then
   SNAP_PTH="$TARGET/opt/frappe-bench/env/lib/python3.14/site-packages/_vybench_snap.pth"
   if [ -d "$(dirname "$SNAP_PTH")" ]; then
     if [ -f "$SNAP_PTH" ] && grep -qx '/snap/vybench/current/lib/python' "$SNAP_PTH" \
-         && grep -qx 'import _vybench_snap_shim' "$SNAP_PTH"; then
+         && grep -qxF 'import importlib.util as _u; _u.find_spec("_vybench_snap_shim") and __import__("_vybench_snap_shim")' "$SNAP_PTH"; then
       echo " [PASS] _vybench_snap.pth adds lib/python and imports the shim"
     else
       echo " [FAIL] _vybench_snap.pth missing or incomplete:"
