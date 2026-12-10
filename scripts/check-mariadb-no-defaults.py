@@ -27,10 +27,12 @@ import sys
 
 BINARIES = ("mariadb-install-db", "mariadb-admin", "mariadbd", "mariadb")
 
-# Optional `exec`, then the program word -- optionally quoted, optionally with a
-# directory prefix such as "$SNAP/usr/bin/" -- then the first argument (if any).
+# Optional leading VAR=val env assignments and/or `exec`, then the program word
+# -- optionally quoted, optionally with a directory prefix such as
+# "$SNAP/usr/bin/" -- then the first argument (if any).
 INVOCATION = re.compile(
-    r"""^\s*(?:exec\s+)?
+    r"""^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+)?
+        (?:exec\s+)?
         (?P<q>["']?)(?:[^\s"']*/)?(?P<prog>%s)(?P=q)
         (?=\s|$)\s*(?P<first>\S*)""" % "|".join(re.escape(b) for b in BINARIES),
     re.VERBOSE,

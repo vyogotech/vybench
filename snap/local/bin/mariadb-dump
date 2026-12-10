@@ -4,6 +4,17 @@
 # the snap: [client] socket= overrides MYSQL_UNIX_PORT, and foreign [client]
 # options (e.g. MySQL 8 ssl-mode) abort `bench backup` and `vybench.mysqldump`.
 # Preserve explicit defaults flags when the caller asks for their own option file.
+# Default to the bundled MariaDB socket only when mariadb.provider=bundled.
+if [ -z "${MYSQL_UNIX_PORT:-}" ] && [ -n "${SNAP_COMMON:-}" ]; then
+  _vb_mdb=bundled
+  if [ -r "$SNAP_COMMON/datastores.env" ]; then
+    while IFS='=' read -r _k _v || [ -n "$_k" ]; do
+      [ "$_k" = "VYBENCH_MARIADB" ] && _vb_mdb="$_v"
+    done < "$SNAP_COMMON/datastores.env"
+  fi
+  [ "$_vb_mdb" = "bundled" ] && export MYSQL_UNIX_PORT="$SNAP_COMMON/run/mysql.sock"
+  unset _vb_mdb _k _v
+fi
 case "${1:-}" in
   --no-defaults|--defaults-file|--defaults-file=*|--defaults-extra-file|--defaults-extra-file=*|--defaults-group-suffix|--defaults-group-suffix=*|--print-defaults)
     exec "$SNAP/usr/bin/mariadb-dump" "$@" ;;

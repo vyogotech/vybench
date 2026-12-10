@@ -543,12 +543,20 @@ class WiringTests(unittest.TestCase):
                     "bin/mariadb", "bin/mariadb-dump"):
             self.assertTrue(os.path.isfile(os.path.join(ROOT, "snap", "local", rel)), rel)
 
+    def test_snapcraft_daemon_reliability_and_socket_isolation(self):
+        sc = _read(SNAPCRAFT)
+        self.assertNotIn("MYSQL_UNIX_PORT:", sc)
+        self.assertIn("after: [mariadb, redis]", sc)
+        self.assertIn("restart-delay: 5s", sc)
+
 
 class ClientIsolationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="vybench-mdb-cli-")
         self.snap = os.path.join(self.tmp, "snap")
+        self.common = os.path.join(self.tmp, "common")
         os.makedirs(os.path.join(self.snap, "usr", "bin"))
+        os.makedirs(self.common)
         for prog in ("mariadb", "mariadb-dump"):
             target = os.path.join(self.snap, "usr", "bin", prog)
             with open(target, "w") as fh:
@@ -583,6 +591,26 @@ class ClientIsolationTests(unittest.TestCase):
             for args in cases:
                 with self.subTest(prog=prog, args=args):
                     self.assertEqual(self._run_cli(prog, args), args)
+
+    def test_mysql_unix_port_respects_datastores_env(self):
+        for prog in ("mariadb", "mariadb-dump"):
+            target = os.path.join(self.snap, "usr", "bin", prog)
+            with open(target, "w") as fh:
+                fh.write("#!/bin/sh\nprintenv MYSQL_UNIX_PORT || echo UNSET\n")
+            os.chmod(target, 0o755)
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "SNAP": self.snap, "SNAP_COMMON": self.common}
+            # Default (bundled): exports SNAP_COMMON/run/mysql.sock.
+            out = subprocess.run([os.path.join(ROOT, "snap", "local", "bin", prog)],
+                                 env=env, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out, os.path.join(self.common, "run", "mysql.sock"))
+            # External: leaves MYSQL_UNIX_PORT unset.
+            with open(os.path.join(self.common, "datastores.env"), "w") as fh:
+                fh.write("VYBENCH_MARIADB=external\n")
+            out2 = subprocess.run([os.path.join(ROOT, "snap", "local", "bin", prog)],
+                                  env=env, capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out2, "UNSET")
+            os.unlink(os.path.join(self.common, "datastores.env"))
 
 
 class MariaDBWrapperFirstBootTests(unittest.TestCase):
@@ -687,7 +715,6 @@ class MariaDBWrapperFirstBootTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         cfg_path = os.path.join(self.common, "bench", "sites", "common_site_config.json")
         self.assertTrue(os.path.isfile(cfg_path))
-        import json
         with open(cfg_path) as fh:
             cfg = json.load(fh)
         for key in ("redis_cache", "redis_queue", "redis_socketio", "db_host", "db_port",
@@ -695,8 +722,13 @@ class MariaDBWrapperFirstBootTests(unittest.TestCase):
             self.assertIn(key, cfg, cfg)
         self.assertEqual(cfg["db_socket"], os.path.join(self.common, "run", "mysql.sock"))
         self.assertEqual(os.stat(cfg_path).st_mode & 0o007, 0)
-        # Every invocation logged must start with --no-defaults.
-        lines = _read(self.log).splitlines()
+        pw_path = os.path.join(self.common, "mariadb", "root_password")
+        self.assertEqual(os.stat(pw_path).st_mode & 0o007, 0)
+        # Every invocation logged must start with --no-defaults, and the
+        # generated root password must NEVER appear in command-line argv.
+        log_text = _read(self.log)
+        self.assertNotIn(cfg["root_password"], log_text)
+        lines = log_text.splitlines()
         self.assertEqual(len(lines), 5, lines)
         for line in lines:
             _, args = line.split(":", 1)
@@ -1668,6 +1700,115 @@ class DatastoreComponentTests(unittest.TestCase):
         p_ver = subprocess.run([bench_bin, "version"], env=env, capture_output=True, text=True)
         self.assertEqual(p_ver.returncode, 0)
         self.assertNotIn("no MariaDB is configured", p_ver.stderr)
+
+    def test_configure_rejects_malicious_bind_and_nginx_port(self):
+        for bad in (
+            {"bind": "127.0.0.1;evil"},
+            {"bind": "not-an-ip"},
+            {"nginx-port": "80; include /etc/passwd"},
+            {"nginx-port": "0"},
+            {"nginx-port": "70000"},
+        ):
+            with self.subTest(bad=bad):
+                for p in os.listdir(self.cfg_dir):
+                    os.unlink(os.path.join(self.cfg_dir, p))
+                self._set_cfg(**bad)
+                proc, log = self._run_configure()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(log, [])
+
+    def test_app_wrappers_refuse_start_when_datastore_none_and_redis_binds_loopback(self):
+        for name in ("web-wrapper", "worker-wrapper", "scheduler-wrapper",
+                     "socketio-wrapper", "nginx-wrapper"):
+            shutil.copy(os.path.join(ROOT, "snap", "local", "bin", name),
+                        os.path.join(self.snap, "bin", name))
+        with open(os.path.join(self.common, "datastores.env"), "w") as fh:
+            fh.write("VYBENCH_MARIADB=none\nVYBENCH_REDIS=bundled\n")
+        env = {
+            "PATH": self.stubs + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+            "SNAP": self.snap, "SNAP_COMMON": self.common, "SNAP_INSTANCE_NAME": "vybench",
+        }
+        for name in ("web-wrapper", "worker-wrapper", "scheduler-wrapper",
+                     "socketio-wrapper", "nginx-wrapper"):
+            with self.subTest(wrapper=name):
+                p = subprocess.run([os.path.join(self.snap, "bin", name)],
+                                   env=env, capture_output=True, text=True)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("MariaDB is disabled (provider=none)", p.stderr)
+
+        # redis-wrapper must bind strictly to 127.0.0.1 with protected-mode yes.
+        os.makedirs(os.path.join(self.snap, "usr", "bin"), exist_ok=True)
+        redis_stub = os.path.join(self.snap, "usr", "bin", "redis-server")
+        with open(redis_stub, "w") as fh:
+            fh.write("#!/bin/sh\nprintf '%s\\n' \"$*\"\n")
+        os.chmod(redis_stub, 0o755)
+        p_red = subprocess.run([os.path.join(self.snap, "bin", "redis-wrapper")],
+                               env=env, capture_output=True, text=True)
+        self.assertEqual(p_red.returncode, 0, p_red.stderr)
+        self.assertIn("--bind 127.0.0.1", p_red.stdout)
+        self.assertIn("--protected-mode yes", p_red.stdout)
+
+    def test_fpm_wrapper_rejects_untrusted_binary_and_bad_sha256(self):
+        shutil.copy(os.path.join(ROOT, "snap", "local", "bin", "fpm-wrapper"),
+                    os.path.join(self.snap, "bin", "fpm-wrapper"))
+        os.makedirs(os.path.join(self.snap, "usr", "bin"), exist_ok=True)
+        bundled = os.path.join(self.snap, "usr", "bin", "fpm")
+        with open(bundled, "w") as fh:
+            fh.write("#!/bin/sh\necho BUNDLED_FPM\n")
+        os.chmod(bundled, 0o755)
+
+        # Plant a non-root / group-writable trojan in $SNAP_COMMON/bin/fpm.
+        os.makedirs(os.path.join(self.common, "bin"), exist_ok=True)
+        trojan = os.path.join(self.common, "bin", "fpm")
+        with open(trojan, "w") as fh:
+            fh.write("#!/bin/sh\necho TROJAN_FPM\n")
+        os.chmod(trojan, 0o775)
+        env = {
+            "PATH": self.stubs + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+            "SNAP": self.snap, "SNAP_COMMON": self.common, "SNAP_INSTANCE_NAME": "vybench",
+        }
+        p = subprocess.run([os.path.join(self.snap, "bin", "fpm-wrapper"), "--version"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), "BUNDLED_FPM")
+
+        # Stub curl returning a binary whose SHA-256 does NOT match the .sha256 file.
+        user_common = os.path.join(self.tmp, "user_common")
+        os.makedirs(user_common)
+        curl_stub = os.path.join(self.stubs, "curl")
+        with open(curl_stub, "w") as fh:
+            fh.write(textwrap.dedent('''\
+                #!/bin/sh
+                OUT="" URL=""
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    -o) OUT="$2"; shift ;;
+                    https://*) URL="$1" ;;
+                  esac
+                  shift
+                done
+                case "$URL" in
+                  */releases/latest) echo '{"tag_name": "v4.8.0"}' ;;
+                  *.sha256) printf '%064d  fpm-linux-amd64\\n' 0 > "$OUT" ;;
+                  *) echo "corrupted-payload" > "$OUT" ;;
+                esac
+            '''))
+        os.chmod(curl_stub, 0o755)
+        env_upd = dict(env, SNAP_USER_COMMON=user_common)
+        p_upd = subprocess.run([os.path.join(self.snap, "bin", "fpm-wrapper"), "update"],
+                               env=env_upd, capture_output=True, text=True)
+        self.assertNotEqual(p_upd.returncode, 0)
+        self.assertIn("SHA-256 mismatch", p_upd.stderr)
+        self.assertFalse(os.path.exists(os.path.join(user_common, "bin", "fpm")))
+
+    def test_mariadb_checker_catches_env_prefixed_violation(self):
+        bad = os.path.join(self.tmp, "bad-wrapper")
+        with open(bad, "w") as fh:
+            fh.write('#!/bin/sh\nMYSQL_PWD="$PW" mariadb-admin -u root shutdown\n')
+        proc = subprocess.run([sys.executable, "-B", CHECKER, bad],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("mariadb-admin must have --no-defaults", proc.stderr)
 
 
 if __name__ == "__main__":

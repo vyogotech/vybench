@@ -48,7 +48,6 @@ environment:
   # venv resolves its own apps without leaking across multi-version benches.
   # Keep in sync with PYTHONPATH in snap/local/bin/snap-common.sh.
   PYTHONPATH: $SNAP/lib/python
-  MYSQL_UNIX_PORT: $SNAP_COMMON/run/mysql.sock
   LC_ALL: C.UTF-8
   LANG: C.UTF-8
 
@@ -94,20 +93,26 @@ apps:
     command: bin/mariadb-wrapper
     daemon: simple
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind]
 
   redis:
     command: bin/redis-wrapper
     daemon: simple
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind]
 
   # Web server. Serves gunicorn in production mode and `bench serve` (auto-reload)
   # in developer mode; the wrapper branches on `snapctl get mode`.
+  # `after` is ordering-only in systemd (not Requires=), so web still starts
+  # cleanly when mariadb or redis is external/disabled.
   web:
     command: bin/web-wrapper
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind]
 
   # One worker per queue, mirroring the supervisor programs that
@@ -119,33 +124,43 @@ apps:
   worker:
     command: bin/worker-wrapper default
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind, home]
 
   worker-short:
     command: bin/worker-wrapper short
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind, home]
 
   worker-long:
     command: bin/worker-wrapper long
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind, home]
 
   # Without this, nothing scheduled ever runs: no email queue flush, no auto-repeat.
   scheduler:
     command: bin/scheduler-wrapper
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind]
 
   # Node realtime server. Frappe's live updates/notifications need this.
   socketio:
     command: bin/socketio-wrapper
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
+    restart-delay: 5s
     plugs: [network, network-bind]
 
   # Developer-mode asset rebuilder. Off unless `snap set vybench mode=developer`.
@@ -153,6 +168,7 @@ apps:
     command: bin/watch-wrapper
     daemon: simple
     restart-condition: always
+    restart-delay: 5s
     install-mode: disable
     plugs: [network, network-bind]
 
@@ -162,7 +178,9 @@ apps:
   nginx:
     command: bin/nginx-wrapper
     daemon: simple
+    after: [web, socketio]
     restart-condition: always
+    restart-delay: 5s
     install-mode: disable
     plugs: [network, network-bind]
 

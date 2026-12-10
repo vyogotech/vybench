@@ -376,7 +376,7 @@ bootstrap_datastores() {
   mkdir -p "${SNAP_COMMON:-}/mariadb" "${SNAP_COMMON:-}/redis" "${SNAP_COMMON:-}/run" 2>/dev/null || true
 
   if [ "$(id -u)" = "0" ]; then
-    chown "$DAEMON_USER:$DAEMON_USER" \
+    chown -h "$DAEMON_USER:$DAEMON_USER" \
       "${SNAP_COMMON:-}/mariadb" "${SNAP_COMMON:-}/redis" "${SNAP_COMMON:-}/run" 2>/dev/null || true
   fi
 
@@ -395,11 +395,11 @@ bootstrap_common() {
   if [ ! -d "$LIVE_BENCH" ]; then
     mkdir -p "$LIVE_BENCH" 2>/dev/null || true
     if [ "$(id -u)" = "0" ]; then
-      chown "$DAEMON_USER:$DAEMON_USER" "$LIVE_BENCH" 2>/dev/null || true
+      chown -h "$DAEMON_USER:$DAEMON_USER" "$LIVE_BENCH" 2>/dev/null || true
     fi
     as_daemon chmod u+rwx,g+rwx,o-rwx "$LIVE_BENCH" 2>/dev/null || true
   elif [ "$(id -u)" = "0" ] && [ "$(get_mode)" = "production" ]; then
-    chown "$DAEMON_USER:$DAEMON_USER" "$LIVE_BENCH" 2>/dev/null || true
+    chown -h "$DAEMON_USER:$DAEMON_USER" "$LIVE_BENCH" 2>/dev/null || true
   fi
 
   # bench's is_bench_directory() requires ALL of paths_in_bench to exist:
@@ -457,9 +457,9 @@ bootstrap_common() {
   # Claim the bench for snap_daemon in production (the managed app tier runs as
   # snap_daemon). Check/chmod through as_daemon because root lacks DAC override.
   if [ "$(id -u)" = "0" ] && [ "$(get_mode)" = "production" ]; then
-    chown "$DAEMON_USER:$DAEMON_USER" "$LIVE_BENCH" 2>/dev/null || true
+    chown -h "$DAEMON_USER:$DAEMON_USER" "$LIVE_BENCH" 2>/dev/null || true
     # shellcheck disable=SC2086
-    chown -R "$DAEMON_USER:$DAEMON_USER" $shared 2>/dev/null || true
+    chown -hR "$DAEMON_USER:$DAEMON_USER" $shared 2>/dev/null || true
   fi
 
   # ug+rwX, not 777: owner and the snap_daemon group get access, everyone else
@@ -650,7 +650,7 @@ materialise_bench() {
   if [ ! -d "$B" ]; then
     mkdir -p "$B" 2>/dev/null || true
     if [ "$(id -u)" = "0" ]; then
-      chown "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
+      chown -h "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
     fi
   fi
   as_daemon mkdir -p "$B/sites" 2>/dev/null || true
@@ -673,13 +673,31 @@ materialise_bench() {
   repair_materialised_env "$B"
 
   if [ "$(id -u)" = "0" ]; then
-    chown -R "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
+    chown -hR "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
   fi
   # Group-shared, not world-readable -- same rule as bootstrap_common. Once $B
   # is 0770 snap_daemon-owned from a prior run, root can no longer traverse
   # into it, so chmod/find must run via as_daemon.
   as_daemon chmod -R ug+rwX,o-rwx "$B" 2>/dev/null || true
   as_daemon find "$B" -type d -exec chmod g+s {} + 2>/dev/null || true
+}
+
+# Guard for app-tier daemon wrappers (web, worker, scheduler, socketio, nginx).
+# The configure hook disables these when a required datastore has provider=none;
+# this also covers a manual `snap start`, exiting with a clear explanation
+# instead of launching gunicorn/worker/node into a crash loop.
+require_datastores_for_service() {
+  local svc="${1:-service}" missing=""
+  case "$(_vb_active_db_type)" in
+    postgres|sqlite) ;;
+    *) [ "$VYBENCH_MARIADB" != "none" ] || missing="MariaDB" ;;
+  esac
+  [ "$VYBENCH_REDIS" != "none" ] || missing="${missing:+$missing and }Redis"
+  if [ -n "$missing" ]; then
+    echo "$SNAP_NAME.$svc: not starting: $missing is disabled (provider=none)." >&2
+    echo "Configure it first: sudo snap set $SNAP_NAME mariadb.provider=bundled|external redis.provider=bundled|external" >&2
+    exit 1
+  fi
 }
 
 # The bench tree is owned by snap_daemon and shared through the snap_daemon
@@ -822,7 +840,7 @@ export_daemon_runtime_dirs() {
   if [ "$(id -u)" = "0" ]; then
     local _vb_d
     for _vb_d in "$HOME/.config" "$HOME/.cache" "$HOME/.local"; do
-      [ -e "$_vb_d" ] && chown -R "$DAEMON_USER:$DAEMON_USER" "$_vb_d" 2>/dev/null || true
+      [ -e "$_vb_d" ] && chown -hR "$DAEMON_USER:$DAEMON_USER" "$_vb_d" 2>/dev/null || true
     done
   fi
   as_daemon mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" \

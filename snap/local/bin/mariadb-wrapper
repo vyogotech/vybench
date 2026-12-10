@@ -20,7 +20,7 @@ bootstrap_datastores
 if [ ! -d "$SNAP_COMMON/bench" ]; then
   mkdir -p "$SNAP_COMMON/bench" 2>/dev/null || true
   if [ "$(id -u)" = "0" ]; then
-    chown "$DAEMON_USER:$DAEMON_USER" "$SNAP_COMMON/bench" 2>/dev/null || true
+    chown -h "$DAEMON_USER:$DAEMON_USER" "$SNAP_COMMON/bench" 2>/dev/null || true
   fi
   as_daemon chmod u+rwx,g+rwx,o-rwx "$SNAP_COMMON/bench" 2>/dev/null || true
 fi
@@ -80,20 +80,23 @@ if [ ! -d "$DATA_DIR/mysql" ]; then
     exit 1
   fi
 
-  "$SNAP/usr/bin/mariadb" --no-defaults -u root -S "$INIT_SOCK" -e "
-    ALTER USER 'root'@'localhost' IDENTIFIED BY '$ROOT_PW';
-    ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '$ROOT_PW';
-    FLUSH PRIVILEGES;"
+  # Feed SQL on stdin and pass shutdown credentials via MYSQL_PWD so the
+  # generated root password never appears in /proc/<pid>/cmdline or `ps`.
+  "$SNAP/usr/bin/mariadb" --no-defaults -u root -S "$INIT_SOCK" <<EOF
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$ROOT_PW';
+ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '$ROOT_PW';
+FLUSH PRIVILEGES;
+EOF
 
-  "$SNAP/usr/bin/mariadb-admin" --no-defaults -u root -p"$ROOT_PW" -S "$INIT_SOCK" shutdown
+  MYSQL_PWD="$ROOT_PW" "$SNAP/usr/bin/mariadb-admin" --no-defaults -u root -S "$INIT_SOCK" shutdown
   wait "$INIT_PID" 2>/dev/null || true
   rm -f "$INIT_SOCK" "$DATA_DIR/init.pid"
 
-  # Record it for the operator, and hand it to bench so `new-site` is
-  # non-interactive. NOTE: common_site_config.json is world-readable, so this
-  # password is not a secret from local users -- it is a large improvement on
-  # the empty password it replaces, not a hardening boundary.
-  echo "$ROOT_PW" > "$DATA_DIR/root_password"
+  # Record it for the operator (0660 inside 0770 $DATA_DIR), and hand it to
+  # bench via common_site_config.json (0660 snap_daemon:snap_daemon) so
+  # `new-site` is non-interactive.
+  (umask 007 && printf '%s\n' "$ROOT_PW" > "$DATA_DIR/root_password")
+  chmod 0660 "$DATA_DIR/root_password" 2>/dev/null || true
   # Re-check provider before modifying bench config: on a fresh install with
   # --no-mariadb / --db-host, configure may have switched providers while
   # mariadb-install-db was still running.

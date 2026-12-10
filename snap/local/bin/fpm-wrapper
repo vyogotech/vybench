@@ -50,7 +50,7 @@ fi
 # at 0777 in the first place.
 if [ -d "$HOME/.fpm" ]; then
   if [ "$(id -u)" = "0" ] && [ -n "${DAEMON_USER:-}" ]; then
-    chown "$DAEMON_USER:$DAEMON_USER" "$HOME/.fpm" "$HOME/.fpm/config.json" 2>/dev/null || true
+    chown -h "$DAEMON_USER:$DAEMON_USER" "$HOME/.fpm" "$HOME/.fpm/config.json" 2>/dev/null || true
   fi
   if command -v as_daemon >/dev/null 2>&1; then
     as_daemon chmod 0775 "$HOME/.fpm" 2>/dev/null || true
@@ -65,11 +65,20 @@ BENCH="${LIVE_BENCH:-${VYBENCH_BENCH:-}}"
 [ -z "$BENCH" ] && [ -L "${SNAP_COMMON:-}/current-bench" ] && BENCH="$(readlink -f "${SNAP_COMMON:-}/current-bench")"
 [ -z "$BENCH" ] && BENCH="${SNAP_COMMON:-}/bench"
 
-# Dynamic FPM resolution: prefer writable dynamic binary in SNAP_COMMON or SNAP_USER_COMMON
+# Dynamic FPM resolution: prefer a trusted updated binary in SNAP_COMMON (must
+# be root-owned and not group/world-writable so snap_daemon/compromised workers
+# cannot swap it out), or in SNAP_USER_COMMON only when invoked unprivileged.
+_fpm_trusted_system_bin() {
+  local p="$1" uid perm
+  [ -f "$p" ] && [ ! -L "$p" ] && [ -x "$p" ] || return 1
+  uid="$(stat -c '%u' "$p" 2>/dev/null || echo 1)"
+  perm="$(stat -c '%a' "$p" 2>/dev/null || echo 777)"
+  [ "$uid" = "0" ] && [ $(( 8#$perm & 022 )) -eq 0 ]
+}
 FPM_BIN="$SNAP/usr/bin/fpm"
-if [ -x "$SNAP_COMMON/bin/fpm" ]; then
+if _fpm_trusted_system_bin "$SNAP_COMMON/bin/fpm"; then
   FPM_BIN="$SNAP_COMMON/bin/fpm"
-elif [ -n "${SNAP_USER_COMMON:-}" ] && [ -x "$SNAP_USER_COMMON/bin/fpm" ]; then
+elif [ "$(id -u)" != "0" ] && [ -n "${SNAP_USER_COMMON:-}" ] && [ -f "$SNAP_USER_COMMON/bin/fpm" ] && [ ! -L "$SNAP_USER_COMMON/bin/fpm" ] && [ -O "$SNAP_USER_COMMON/bin/fpm" ] && [ -x "$SNAP_USER_COMMON/bin/fpm" ]; then
   FPM_BIN="$SNAP_USER_COMMON/bin/fpm"
 fi
 
@@ -84,32 +93,53 @@ if [ "${1:-}" = "update" ] || [ "${1:-}" = "self-update" ]; then
   esac
   OS="linux"
 
-  LATEST_TAG=$(curl -sSL "https://api.github.com/repos/vyogotech/fpm/releases/latest" 2>/dev/null | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' || true)
-  if [ -z "$LATEST_TAG" ]; then
-    echo "vybench.fpm: error: could not fetch latest release from GitHub" >&2
+  LATEST_TAG=$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/vyogotech/fpm/releases/latest" 2>/dev/null | grep '"tag_name":' | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+  if [ -z "$LATEST_TAG" ] || ! printf '%s' "$LATEST_TAG" | grep -Eq '^v?[0-9A-Za-z._-]+$'; then
+    echo "vybench.fpm: error: could not fetch valid release tag from GitHub" >&2
     exit 1
   fi
 
   TARGET_DIR="$SNAP_COMMON/bin"
-  if [ ! -w "$SNAP_COMMON" ] && [ -n "${SNAP_USER_COMMON:-}" ]; then
-    TARGET_DIR="$SNAP_USER_COMMON/bin"
+  if [ "$(id -u)" != "0" ] || [ ! -w "$SNAP_COMMON" ]; then
+    if [ -n "${SNAP_USER_COMMON:-}" ]; then
+      TARGET_DIR="$SNAP_USER_COMMON/bin"
+    else
+      echo "vybench.fpm: error: run with sudo to update system fpm in $SNAP_COMMON/bin" >&2
+      exit 1
+    fi
   fi
-  mkdir -p "$TARGET_DIR"
+  (umask 022 && mkdir -p "$TARGET_DIR")
 
-  URL="https://github.com/vyogotech/fpm/releases/download/$LATEST_TAG/fpm-$OS-$ARCH"
+  ASSET="fpm-$OS-$ARCH"
+  BASE_URL="https://github.com/vyogotech/fpm/releases/download/$LATEST_TAG"
+  URL="$BASE_URL/$ASSET"
+  SHA_URL="$BASE_URL/$ASSET.sha256"
   echo "vybench.fpm: Downloading FPM $LATEST_TAG ($OS-$ARCH)..."
-  TMP="$TARGET_DIR/fpm.tmp.$$"
-  if ! curl -sSL -f -o "$TMP" "$URL"; then
+  TMP="$(mktemp "$TARGET_DIR/fpm.tmp.XXXXXX")"
+  TMP_SHA="$(mktemp "$TARGET_DIR/fpm.sha.XXXXXX")"
+  trap 'rm -f "$TMP" "$TMP_SHA"' EXIT
+  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP" "$URL"; then
     echo "vybench.fpm: error: download failed from $URL" >&2
-    rm -f "$TMP"
+    exit 1
+  fi
+  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP_SHA" "$SHA_URL"; then
+    echo "vybench.fpm: error: checksum download failed from $SHA_URL (refusing to install unverified binary)" >&2
+    exit 1
+  fi
+  EXPECTED_SHA="$(awk '{print $1; exit}' "$TMP_SHA" | tr 'A-F' 'a-f')"
+  ACTUAL_SHA="$(sha256sum "$TMP" | awk '{print $1}')"
+  if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$' || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+    echo "vybench.fpm: error: SHA-256 mismatch for $ASSET (expected ${EXPECTED_SHA:-invalid}, got $ACTUAL_SHA)" >&2
     exit 1
   fi
   chmod 0755 "$TMP"
   mv -f "$TMP" "$TARGET_DIR/fpm"
-  if [ -n "${DAEMON_USER:-}" ]; then
-    chown -R "$DAEMON_USER:$DAEMON_USER" "$TARGET_DIR" 2>/dev/null || true
-  fi
-  echo "vybench.fpm: Successfully installed FPM $LATEST_TAG to $TARGET_DIR/fpm"
+  rm -f "$TMP_SHA"
+  trap - EXIT
+  # Keep $SNAP_COMMON/bin root-owned 0755 (never snap_daemon-writable) so
+  # daemons or group members cannot tamper with the binary.
+  chmod 0755 "$TARGET_DIR" 2>/dev/null || true
+  echo "vybench.fpm: Successfully verified and installed FPM $LATEST_TAG to $TARGET_DIR/fpm"
   exit 0
 fi
 

@@ -949,6 +949,40 @@ func (m *Manager) writeBenchConfig(benchPath, benchID, dbEngine, version string)
 	} else {
 		cfg["db_type"] = "mariadb"
 	}
+	if DetectPlatform() == PlatformSnap {
+		ds := SnapDatastores()
+		if dbEngine != "postgres" {
+			switch ds.MariaDB {
+			case "external":
+				delete(cfg, "db_socket")
+				if ds.DBHost != "" {
+					cfg["db_host"] = ds.DBHost
+				} else {
+					cfg["db_host"] = "127.0.0.1"
+				}
+				if ds.DBPort != 0 {
+					cfg["db_port"] = ds.DBPort
+				} else {
+					cfg["db_port"] = 3306
+				}
+			case "none":
+				delete(cfg, "db_socket")
+			}
+		}
+		if ds.Redis == "external" {
+			cacheURL := ds.RedisCacheURL
+			if cacheURL == "" {
+				cacheURL = "redis://127.0.0.1:6379"
+			}
+			queueURL := ds.RedisQueueURL
+			if queueURL == "" {
+				queueURL = "redis://127.0.0.1:6379"
+			}
+			cfg["redis_cache"] = cacheURL
+			cfg["redis_queue"] = queueURL
+			cfg["redis_socketio"] = queueURL
+		}
+	}
 	return writeConfig(path, cfg)
 }
 

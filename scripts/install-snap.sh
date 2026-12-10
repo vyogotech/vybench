@@ -214,16 +214,15 @@ fi
 # `snap install` cannot take options, so these are applied straight after it.
 # Only what was asked for is set: re-running without these flags leaves an
 # existing install's datastore settings alone.
-SET_ARGS=""
-[ -z "$MARIADB_PROVIDER" ] || SET_ARGS="$SET_ARGS mariadb.provider=$MARIADB_PROVIDER"
-[ -z "$DB_HOST" ]          || SET_ARGS="$SET_ARGS mariadb.host=$DB_HOST"
-[ -z "$DB_PORT" ]          || SET_ARGS="$SET_ARGS mariadb.port=$DB_PORT"
-[ -z "$REDIS_PROVIDER" ]   || SET_ARGS="$SET_ARGS redis.provider=$REDIS_PROVIDER"
-[ -z "$REDIS_URL" ]        || SET_ARGS="$SET_ARGS redis.url=$REDIS_URL"
-if [ -n "$SET_ARGS" ]; then
-  say "Configuring datastores:$SET_ARGS"
-  # shellcheck disable=SC2086  # deliberate word splitting; values have no spaces
-  asroot snap set "$SNAP_NAME" $SET_ARGS
+set --
+[ -z "$MARIADB_PROVIDER" ] || set -- "$@" "mariadb.provider=$MARIADB_PROVIDER"
+[ -z "$DB_HOST" ]          || set -- "$@" "mariadb.host=$DB_HOST"
+[ -z "$DB_PORT" ]          || set -- "$@" "mariadb.port=$DB_PORT"
+[ -z "$REDIS_PROVIDER" ]   || set -- "$@" "redis.provider=$REDIS_PROVIDER"
+[ -z "$REDIS_URL" ]        || set -- "$@" "redis.url=$REDIS_URL"
+if [ $# -gt 0 ]; then
+  say "Configuring datastores: $*"
+  asroot snap set "$SNAP_NAME" "$@"
   # On a fresh install the bundled server's first boot has already created an
   # (empty) datadir before the setting above could be applied. Nothing can be
   # in it yet, so remove it; snapd stopped the server when `snap set` returned.

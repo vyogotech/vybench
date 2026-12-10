@@ -18,10 +18,15 @@ The quickest route installs the snap and does the one-time setup from §2 (the
 `bench`/`fpm`/`vybench-tui` aliases and `snap_daemon` group access) in one go:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
 
 # For app development, also switch to developer mode (§7):
-curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh -s -- --dev
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh -s -- --dev
+
+# Or download, inspect, and run from a pinned release tag instead of piping to sh:
+curl --proto '=https' --tlsv1.2 -fsSL -o install-snap.sh \
+  https://raw.githubusercontent.com/vyogotech/vybench/<tag>/scripts/install-snap.sh
+less install-snap.sh && sh install-snap.sh --dry-run
 ```
 
 It is idempotent (safe to re-run) and takes `--channel`, `--snap-file PATH` (a local
@@ -219,6 +224,12 @@ sudo snap set vybench redis.purge=true
 sudo snap set vybench mariadb.provider=bundled
 sudo snap set vybench redis.provider=bundled
 ```
+
+> **Tip (authenticated Redis):** If your external Redis URL includes a password, prefer setting
+> `sudo snap set vybench redis.provider=external` and then updating `redis_cache` / `redis_queue`
+> via `bench set-config -g` (or editing `sites/common_site_config.json`, mode `0660`) rather than
+> passing credentials on the `snap set` command line. Hand edits are preserved across refreshes
+> until you change `redis.*` settings again.
 
 ### PostgreSQL & SQLite
 
