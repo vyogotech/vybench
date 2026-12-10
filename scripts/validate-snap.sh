@@ -104,12 +104,21 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
   # Check 6: psutil confinement shim (issue #3) is wired up and shipped. It
   # lives outside apps/frappe so the frappe git tree stays clean.
   PYTHONPATH_LINE="$(grep -E '^[[:space:]]*PYTHONPATH:' "$TARGET" | head -1 | sed -E 's/^[[:space:]]*PYTHONPATH:[[:space:]]*//')"
-  if [ "${PYTHONPATH_LINE%%:*}" = '$SNAP/lib/python' ]; then
-    echo " [PASS] \$SNAP/lib/python is first on PYTHONPATH"
+  if [ "$PYTHONPATH_LINE" = '$SNAP/lib/python' ]; then
+    echo " [PASS] PYTHONPATH is strictly \$SNAP/lib/python"
   else
-    echo " [FAIL] \$SNAP/lib/python must be the FIRST PYTHONPATH entry (got: ${PYTHONPATH_LINE:-none})"
+    echo " [FAIL] PYTHONPATH must be strictly \$SNAP/lib/python (got: ${PYTHONPATH_LINE:-none})"
     ERRORS=$((ERRORS + 1))
   fi
+
+  PATH_LINE="$(grep -E '^[[:space:]]*PATH:' "$TARGET" | head -1 | sed -E 's/^[[:space:]]*PATH:[[:space:]]*//')"
+  if echo "$PATH_LINE" | grep -qE '^\$SNAP/bin:\$SNAP/opt/frappe-bench/env/bin:.*\$SNAP/usr/bin'; then
+    echo " [PASS] PATH puts \$SNAP/bin and venv env/bin before \$SNAP/usr/bin"
+  else
+    echo " [FAIL] PATH must put \$SNAP/bin and \$SNAP/opt/frappe-bench/env/bin before \$SNAP/usr/bin (got: ${PATH_LINE:-none})"
+    ERRORS=$((ERRORS + 1))
+  fi
+
   for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py; do
     if [ -f "$SNAP_LOCAL/$f" ]; then
       echo " [PASS] snap/local/$f present"
@@ -130,6 +139,38 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
     ERRORS=$((ERRORS + 1))
   else
     echo " [PASS] snap-common.sh leaves apps/frappe git working tree clean"
+  fi
+
+  # Check 7: retired vypgbench postgres-wrapper must not ship (breaks MariaDB snaps)
+  if [ -e "$SNAP_LOCAL/bin/postgres-wrapper" ]; then
+    echo " [FAIL] dead snap/local/bin/postgres-wrapper exists (would break MariaDB snaps)"
+    ERRORS=$((ERRORS + 1))
+  else
+    echo " [PASS] dead snap/local/bin/postgres-wrapper is absent"
+  fi
+
+  # Check 8: isolated MariaDB client wrappers + developer toolchain deps
+  for cli in mariadb mariadb-dump; do
+    if [ -x "$SNAP_LOCAL/bin/$cli" ] && grep -q -- '--no-defaults' "$SNAP_LOCAL/bin/$cli"; then
+      echo " [PASS] snap/local/bin/$cli isolates from host /etc/mysql (--no-defaults)"
+    else
+      echo " [FAIL] snap/local/bin/$cli missing, not executable, or lacks --no-defaults"
+      ERRORS=$((ERRORS + 1))
+    fi
+  done
+  for pkg in pkg-config postgresql-client sqlite3 less; do
+    if grep -qE "^[[:space:]]*-[[:space:]]+${pkg}([[:space:]]|#|$)" "$TARGET"; then
+      echo " [PASS] system-deps stages $pkg"
+    else
+      echo " [FAIL] system-deps missing $pkg"
+      ERRORS=$((ERRORS + 1))
+    fi
+  done
+  if [ -n "$(find "$SNAP_LOCAL" -type d -name '__pycache__' 2>/dev/null || true)" ]; then
+    echo " [FAIL] __pycache__ directory found under $SNAP_LOCAL"
+    ERRORS=$((ERRORS + 1))
+  else
+    echo " [PASS] no __pycache__ under $SNAP_LOCAL"
   fi
 
   echo ""
@@ -194,11 +235,37 @@ if [ -d "$TARGET" ]; then
     fi
   fi
 
-  # Check 5: Primed/extracted snap ships the runtime shims (only meaningful
-  # where the wrappers part is present, i.e. prime/ or a built .snap -- not a
-  # single part's install dir).
+  # Check 5: Primed/extracted snap ships the runtime shims, isolated MariaDB
+  # clients, and developer tools (full payload checks run when wrappers are
+  # present, i.e. prime/ or an extracted .snap).
+  if [ -e "$TARGET/bin/postgres-wrapper" ]; then
+    echo " [FAIL] dead bin/postgres-wrapper present in payload (would break MariaDB snaps)"
+    ERRORS=$((ERRORS + 1))
+  else
+    echo " [PASS] dead bin/postgres-wrapper absent from payload"
+  fi
+  if [ -d "$TARGET/lib" ] && [ -n "$(find "$TARGET/lib" -type d -name '__pycache__' 2>/dev/null || true)" ]; then
+    echo " [FAIL] __pycache__ found under $TARGET/lib"
+    ERRORS=$((ERRORS + 1))
+  fi
   if [ -f "$TARGET/bin/mariadb-wrapper" ]; then
     for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py; do
+      if [ -f "$TARGET/$f" ]; then
+        echo " [PASS] $f present in snap payload"
+      else
+        echo " [FAIL] Missing $f in snap payload"
+        ERRORS=$((ERRORS + 1))
+      fi
+    done
+    for cli in bin/mariadb bin/mariadb-dump bin/mysql bin/mysqldump; do
+      if [ -x "$TARGET/$cli" ]; then
+        echo " [PASS] $cli present and executable in snap payload"
+      else
+        echo " [FAIL] Missing or non-executable $cli in snap payload"
+        ERRORS=$((ERRORS + 1))
+      fi
+    done
+    for f in usr/bin/psql usr/bin/pg_dump usr/bin/sqlite3 usr/bin/less usr/include/python3.14/Python.h opt/frappe-bench/Procfile; do
       if [ -f "$TARGET/$f" ]; then
         echo " [PASS] $f present in snap payload"
       else

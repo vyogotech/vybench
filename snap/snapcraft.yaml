@@ -38,12 +38,16 @@ environment:
   # NOTE: $SNAPCRAFT_ARCH_TRIPLET is a build-time variable and is not expanded
   # here on core24, so both triplets are listed literally. A non-existent
   # directory on LD_LIBRARY_PATH is ignored by the loader, so this is safe.
-  PATH: $SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$SNAP/bin:$SNAP/opt/frappe-bench/env/bin:$PATH
+  # $SNAP/bin first (busybox tar, node/yarn, isolated mariadb/mariadb-dump client
+  # wrappers), then the packaged venv ($SNAP/opt/frappe-bench/env/bin: python3=3.14,
+  # pip, bench) BEFORE $SNAP/usr/bin (where apt's python3=3.12 lives).
+  PATH: $SNAP/bin:$SNAP/opt/frappe-bench/env/bin:$SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$PATH
   LD_LIBRARY_PATH: $SNAP/usr/lib/x86_64-linux-gnu:$SNAP/usr/lib/aarch64-linux-gnu:$SNAP/usr/lib:$SNAP/lib/x86_64-linux-gnu:$SNAP/lib/aarch64-linux-gnu:$SNAP/lib:$LD_LIBRARY_PATH
-  # $SNAP/lib/python first: it holds only the psutil confinement shim and its
-  # sitecustomize.py loader, which nothing else may shadow. Keep in sync with
-  # PYTHONPATH in snap/local/bin/snap-common.sh.
-  PYTHONPATH: $SNAP/lib/python:$SNAP/opt/frappe-bench/apps/frappe:$SNAP/opt/frappe-bench/env/lib/python3.14/site-packages
+  # Only $SNAP/lib/python belongs on PYTHONPATH: it holds only sitecustomize.py
+  # and _vybench_snap_shim.py (the psutil confinement shim). Each bench's own
+  # venv resolves its own apps without leaking across multi-version benches.
+  # Keep in sync with PYTHONPATH in snap/local/bin/snap-common.sh.
+  PYTHONPATH: $SNAP/lib/python
   MYSQL_UNIX_PORT: $SNAP_COMMON/run/mysql.sock
   LC_ALL: C.UTF-8
   LANG: C.UTF-8
@@ -166,11 +170,11 @@ apps:
   # what makes redirection useful -- `vybench.mysqldump db > ~/dump.sql` writes
   # to the invoking user's directory, and `mysql < ~/schema.sql` reads from it.
   mysql:
-    command: usr/bin/mariadb
+    command: bin/mariadb
     plugs: [network, home]
 
   mysqldump:
-    command: usr/bin/mariadb-dump
+    command: bin/mariadb-dump
     plugs: [network, home]
 
   redis-cli:
@@ -186,6 +190,8 @@ parts:
     source: snap/local
     override-build: |
       craftctl default
+      find "$SNAPCRAFT_PART_INSTALL" -name '__pycache__' -exec rm -rf {} +
+      find "$SNAPCRAFT_PART_INSTALL" -name '*.pyc' -delete
       chmod 755 $SNAPCRAFT_PART_INSTALL/bin/*
       chmod -R a+rX $SNAPCRAFT_PART_INSTALL/lib
       # `tar` for everything that runs inside the snap. The base's GNU tar 1.35
@@ -198,6 +204,10 @@ parts:
       # lines frappe uses (`tar cf - X | gzip`, `tar xvf F --strip 2`). It sits in
       # $SNAP/bin, which precedes the base's /usr/bin on PATH.
       ln -sf ../usr/bin/busybox $SNAPCRAFT_PART_INSTALL/bin/tar
+      # Isolate MariaDB clients (`mariadb`, `mysql`, `mariadb-dump`, `mysqldump`)
+      # from host /etc/mysql option files (issue #4).
+      ln -sf mariadb $SNAPCRAFT_PART_INSTALL/bin/mysql
+      ln -sf mariadb-dump $SNAPCRAFT_PART_INSTALL/bin/mysqldump
 
   # ── Interactive TUI and multi-bench CLI ────────────────────────────────────
   # bench-wrapper hands a bare `bench`, `bench tui`, and the multi-bench
@@ -254,6 +264,10 @@ parts:
       - ca-certificates
       - gcc
       - make
+      - pkg-config          # required by bench init/get-app (mysqlclient, C extensions)
+      - postgresql-client   # psql, pg_dump, pg_restore for PostgreSQL benches
+      - sqlite3             # Frappe v16 SQLite benches
+      - less                # Frappe `bench mariadb` uses --pager=less -SFX
       - jq
       - socat
       - wkhtmltopdf
@@ -268,6 +282,25 @@ parts:
       - fontconfig-config
       - fonts-liberation
       - fonts-dejavu-core
+    override-build: |
+      craftctl default
+      # Debian's postgresql-client points /usr/bin/{psql,pg_dump,...} at
+      # pg_wrapper (a Perl script that looks in /etc/postgresql and
+      # /usr/lib/postgresql on the host/base, failing under strict confinement).
+      # Replace them with relative symlinks straight to the staged client binaries.
+      PG_BIN_DIR=$(find "$SNAPCRAFT_PART_INSTALL/usr/lib/postgresql" -mindepth 2 -maxdepth 2 -name bin -type d 2>/dev/null | sort -V | tail -1 || true)
+      if [ -n "$PG_BIN_DIR" ]; then
+        PG_VER=$(basename "$(dirname "$PG_BIN_DIR")")
+        mkdir -p "$SNAPCRAFT_PART_INSTALL/usr/bin"
+        for b in psql pg_dump pg_dumpall pg_restore pg_isready createdb dropdb; do
+          if [ -f "$PG_BIN_DIR/$b" ]; then
+            ln -sfn "../lib/postgresql/$PG_VER/bin/$b" "$SNAPCRAFT_PART_INSTALL/usr/bin/$b"
+          fi
+        done
+      fi
+      test -e "$SNAPCRAFT_PART_INSTALL/usr/bin/psql" \
+        && test -e "$SNAPCRAFT_PART_INSTALL/usr/bin/pg_dump" \
+        || { echo "FATAL: postgresql-client binaries (psql/pg_dump) missing or broken"; exit 1; }
 
   # ── 2. Redis (compiled from source with MALLOC=libc for cross-arch safety) ──
   redis-server:
@@ -370,7 +403,9 @@ parts:
         # Configure yarn
         yarn config set ignore-engines true || true
 
-        # bench init creates $SNAPCRAFT_PART_INSTALL/opt/frappe-bench from scratch
+        # bench init creates $SNAPCRAFT_PART_INSTALL/opt/frappe-bench from scratch.
+        # bench's setup_procfile() checks os.environ.get("CI") to skip watch.
+        unset CI
         cd $SNAPCRAFT_PART_INSTALL/opt
         rm -rf frappe-bench
         /tmp/bench-bootstrap/env/bin/bench init \
@@ -394,10 +429,12 @@ parts:
         /tmp/bench-bootstrap/env/bin/bench get-app erpnext --branch version-16
       "
 
-      # --- Bundle Python 3.14 and fix virtualenv symlinks ---
-      mkdir -p $SNAPCRAFT_PART_INSTALL/usr/bin $SNAPCRAFT_PART_INSTALL/usr/lib
+      # --- Bundle Python 3.14, C headers, and fix virtualenv symlinks ---
+      mkdir -p $SNAPCRAFT_PART_INSTALL/usr/bin $SNAPCRAFT_PART_INSTALL/usr/lib $SNAPCRAFT_PART_INSTALL/usr/include
       cp -a /usr/bin/python3.14* $SNAPCRAFT_PART_INSTALL/usr/bin/
       cp -a /usr/lib/python3.14 $SNAPCRAFT_PART_INSTALL/usr/lib/
+      cp -a /usr/include/python3.14 $SNAPCRAFT_PART_INSTALL/usr/include/
+      chmod -R a+rX $SNAPCRAFT_PART_INSTALL/usr/include
 
       VENV_BIN=$SNAPCRAFT_PART_INSTALL/opt/frappe-bench/env/bin
       rm -f $VENV_BIN/python3.14 $VENV_BIN/python $VENV_BIN/python3
@@ -408,8 +445,13 @@ parts:
       ln -sf python3.14 $VENV_BIN/python3
       ln -sf python3.14 $VENV_BIN/python
 
-      # Fix build-time shebangs in venv executables
-      find $VENV_BIN -type f -exec sed -i '1s|^#!/.*/python.*|#!/usr/bin/env python3|' {} + 2>/dev/null || true
+      # Fix build-time shebangs in text scripts only (never touch ELF binaries like uv/uvx)
+      for f in "$VENV_BIN"/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        if head -c 2 "$f" 2>/dev/null | grep -q '^#!'; then
+          sed -i '1s|^#!/.*/python.*|#!/usr/bin/env python3|' "$f"
+        fi
+      done
 
       # Fail the build loudly if the relative depth ever regresses.
       test -e "$VENV_BIN/python3.14" \
@@ -427,11 +469,14 @@ parts:
         "$PYVENV_CFG"
       echo "--- pyvenv.cfg after rewrite ---"; cat "$PYVENV_CFG"
 
-      # Rewrite build-time part install paths in site-packages pth files to runtime snap path
+      # Rewrite build-time part install paths in site-packages metadata to runtime snap path
       SITE_PACKAGES=$SNAPCRAFT_PART_INSTALL/opt/frappe-bench/env/lib/python3.14/site-packages
       if [ -d "$SITE_PACKAGES" ]; then
-        find "$SITE_PACKAGES" -type f \( -name "*.pth" -o -name "*.py" -o -name "*.egg-link" \) \
+        find "$SITE_PACKAGES" -type f \( -name "*.pth" -o -name "*.py" -o -name "*.egg-link" -o -name "direct_url.json" \) \
           -exec sed -i "s|$SNAPCRAFT_PART_INSTALL/opt/frappe-bench|/snap/vybench/current/opt/frappe-bench|g" {} + 2>/dev/null || true
+        if grep -rnF "$SNAPCRAFT_PART_INSTALL" "$SITE_PACKAGES" --include="*.pth" --include="*.egg-link" --include="__editable__*.py" --include="direct_url.json" 2>/dev/null; then
+          echo "FATAL: build-time paths remain in site-packages metadata"; exit 1
+        fi
         # Load the psutil confinement shim (snap/local/lib/python) even when
         # PYTHONPATH is cleared. The `import` line loads it directly, so this
         # does not depend on our sitecustomize.py winning the module search.

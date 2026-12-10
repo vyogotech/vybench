@@ -1,0 +1,13 @@
+#!/bin/bash
+# Isolate bundled MariaDB client from host /etc/mysql (issue #4).
+# On WSL2 and non-AppArmor distros, snap-confine exposes host /etc/mysql inside
+# the snap: [client] socket= overrides MYSQL_UNIX_PORT, and foreign [client]
+# options (e.g. MySQL 8 ssl-mode) abort `bench backup`, `bench restore`,
+# `bench mariadb`, and `vybench.mysql`. Preserve explicit defaults flags when
+# the caller asks for their own option file.
+case "${1:-}" in
+  --no-defaults|--defaults-file|--defaults-file=*|--defaults-extra-file|--defaults-extra-file=*|--defaults-group-suffix|--defaults-group-suffix=*|--print-defaults)
+    exec "$SNAP/usr/bin/mariadb" "$@" ;;
+  *)
+    exec "$SNAP/usr/bin/mariadb" --no-defaults "$@" ;;
+esac

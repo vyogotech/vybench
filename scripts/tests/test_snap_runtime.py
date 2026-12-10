@@ -132,7 +132,7 @@ class ShimTests(unittest.TestCase):
 
     def _run(self, args, env, code):
         proc = subprocess.run(
-            [sys.executable] + args + ["-c", code],
+            [sys.executable, "-B"] + args + ["-c", code],
             env=env, capture_output=True, text=True, cwd=self.tmp,
         )
         return proc
@@ -266,7 +266,7 @@ class ShimTests(unittest.TestCase):
             print("OK")
         ''')
         env = _clean_env(PYTHONPATH=SHIM_DIR)
-        proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        proc = subprocess.run([sys.executable, "-B", "-c", code], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     @unittest.skipUnless(_have_real_psutil(), "real psutil not installed")
@@ -282,7 +282,7 @@ class ShimTests(unittest.TestCase):
             except subprocess.SubprocessError:
                 print("FAILED-AS-EXPECTED")
         ''')
-        proc = subprocess.run([sys.executable, "-c", code], env=_clean_env(),
+        proc = subprocess.run([sys.executable, "-B", "-c", code], env=_clean_env(),
                               capture_output=True, text=True)
         self.assertIn("FAILED-AS-EXPECTED", proc.stdout, proc.stderr)
 
@@ -494,16 +494,27 @@ class MariadbCheckerTests(unittest.TestCase):
 
 
 class WiringTests(unittest.TestCase):
-    def test_pythonpath_puts_shim_first(self):
+    def test_pythonpath_is_only_shim_dir(self):
         yaml_line = re.search(r"^\s*PYTHONPATH:\s*(\S+)", _read(SNAPCRAFT), re.M).group(1)
-        self.assertEqual(yaml_line.split(":")[0], "$SNAP/lib/python")
+        self.assertEqual(yaml_line, "$SNAP/lib/python")
         sh_line = re.search(r'^export PYTHONPATH="([^"]+)"', _read(SNAP_COMMON), re.M).group(1)
-        self.assertEqual(sh_line.split(":")[0], "$SNAP/lib/python")
+        self.assertEqual(sh_line, "$SNAP/lib/python")
+
+    def test_path_puts_snap_bin_and_venv_before_usr_bin(self):
+        yaml_path = re.search(r"^\s*PATH:\s*(\S+)", _read(SNAPCRAFT), re.M).group(1)
+        parts = yaml_path.split(":")
+        self.assertLess(parts.index("$SNAP/bin"), parts.index("$SNAP/usr/bin"))
+        self.assertLess(parts.index("$SNAP/opt/frappe-bench/env/bin"), parts.index("$SNAP/usr/bin"))
+
+        sh_path = re.search(r'^export PATH="([^"]+)"', _read(SNAP_COMMON), re.M).group(1)
+        sh_parts = sh_path.split(":")
+        self.assertLess(sh_parts.index("$SNAP/bin"), sh_parts.index("$SNAP/usr/bin"))
+        self.assertLess(sh_parts.index("$BENCH_ROOT/env/bin"), sh_parts.index("$SNAP/usr/bin"))
 
     def test_pth_imports_shim(self):
         # Both writers must emit the exact same, revert-tolerant import line.
         self.assertIn(f"'{PTH_IMPORT}'", _read(SNAPCRAFT))
-        self.assertIn(f"local pth_import='{PTH_IMPORT}'", _read(SNAP_COMMON))
+        self.assertIn(f"pth_import='{PTH_IMPORT}'", _read(SNAP_COMMON))
         self.assertNotRegex(_read(SNAPCRAFT) + _read(SNAP_COMMON), r"\\nimport _vybench_snap_shim\\n")
 
     def test_snap_common_uses_helper_and_never_patches_frappe(self):
@@ -512,10 +523,476 @@ class WiringTests(unittest.TestCase):
         self.assertNotRegex(text, r"\bwrap_try\b")
         self.assertNotIn("<<'PYEOF' 2>/dev/null || true\nimport re", text)
 
+    def test_no_dead_postgres_wrapper_or_pghost(self):
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "snap", "local", "bin", "postgres-wrapper")))
+        self.assertNotIn("postgres-wrapper", _read(SNAP_COMMON))
+        self.assertNotIn("postgres-wrapper", _read(os.path.join(ROOT, "snap", "hooks", "configure")))
+        self.assertNotIn("export PGHOST", _read(SNAP_COMMON))
+
+    def test_configure_hook_wiring(self):
+        cfg_hook = _read(os.path.join(ROOT, "snap", "hooks", "configure"))
+        self.assertIn('daemon_test -f "$CFG"', cfg_hook)
+        self.assertIn('repair_materialised_env "$LIVE_BENCH"', cfg_hook)
+        self.assertIn('disable_svc "nginx"', cfg_hook)
+        self.assertIn('snapctl restart "$SNAP_NAME.nginx"', cfg_hook)
+
     def test_shim_files_present(self):
         for rel in ("lib/python/sitecustomize.py", "lib/python/_vybench_snap_shim.py",
-                    "lib/vybench/revert_frappe_low_prio_patch.py"):
+                    "lib/vybench/revert_frappe_low_prio_patch.py",
+                    "bin/mariadb", "bin/mariadb-dump"):
             self.assertTrue(os.path.isfile(os.path.join(ROOT, "snap", "local", rel)), rel)
+
+
+class ClientIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vybench-mdb-cli-")
+        self.snap = os.path.join(self.tmp, "snap")
+        os.makedirs(os.path.join(self.snap, "usr", "bin"))
+        for prog in ("mariadb", "mariadb-dump"):
+            target = os.path.join(self.snap, "usr", "bin", prog)
+            with open(target, "w") as fh:
+                fh.write("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+            os.chmod(target, 0o755)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_cli(self, prog, args):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SNAP": self.snap}
+        return subprocess.run(
+            [os.path.join(ROOT, "snap", "local", "bin", prog)] + args,
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+
+    def test_prepends_no_defaults_normally(self):
+        for prog in ("mariadb", "mariadb-dump"):
+            self.assertEqual(self._run_cli(prog, []), ["--no-defaults"])
+            self.assertEqual(self._run_cli(prog, ["-u", "root", "db"]), ["--no-defaults", "-u", "root", "db"])
+
+    def test_preserves_explicit_defaults_flags(self):
+        cases = [
+            ["--no-defaults", "-u", "root"],
+            ["--defaults-file=/tmp/my.cnf", "-u", "root"],
+            ["--defaults-file", "/tmp/my.cnf"],
+            ["--defaults-extra-file=/tmp/extra.cnf"],
+            ["--defaults-group-suffix=_vy", "-e", "SELECT 1"],
+            ["--print-defaults"],
+        ]
+        for prog in ("mariadb", "mariadb-dump"):
+            for args in cases:
+                with self.subTest(prog=prog, args=args):
+                    self.assertEqual(self._run_cli(prog, args), args)
+
+
+class MariaDBWrapperFirstBootTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vybench-mdb-wrap-")
+        self.snap = os.path.join(self.tmp, "snap")
+        self.common = os.path.join(self.tmp, "common")
+        for d in (
+            os.path.join(self.snap, "bin"),
+            os.path.join(self.snap, "config"),
+            os.path.join(self.snap, "usr", "bin"),
+            os.path.join(self.snap, "usr", "sbin"),
+            os.path.join(self.snap, "opt", "frappe-bench", "env", "bin"),
+            os.path.join(self.snap, "opt", "frappe-bench", "sites"),
+            os.path.join(self.common),
+        ):
+            os.makedirs(d, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "snap", "local", "bin", "snap-common.sh"),
+                    os.path.join(self.snap, "bin", "snap-common.sh"))
+        shutil.copy(os.path.join(ROOT, "snap", "local", "bin", "mariadb-wrapper"),
+                    os.path.join(self.snap, "bin", "mariadb-wrapper"))
+        shutil.copy(os.path.join(ROOT, "snap", "local", "config", "common_site_config.json"),
+                    os.path.join(self.snap, "config", "common_site_config.json"))
+        os.symlink(sys.executable, os.path.join(self.snap, "opt", "frappe-bench", "env", "bin", "python3.14"))
+        self.log = os.path.join(self.tmp, "invocations.log")
+        self._write_stubs()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_stubs(self, fail_bootstrap_daemon=False):
+        with open(os.path.join(self.snap, "usr", "bin", "mariadb-install-db"), "w") as fh:
+            fh.write(textwrap.dedent(f'''\
+                #!/bin/sh
+                printf '%s\\n' "install:$(printf '%s' "$*" | tr '\\n' ' ')" >> {self.log!r}
+                for a in "$@"; do
+                  case "$a" in --datadir=*) mkdir -p "${{a#--datadir=}}/mysql" ;; esac
+                done
+            '''))
+        if fail_bootstrap_daemon:
+            mariadbd_body = (
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"mariadbd:$(printf '%s' \"$*\" | tr '\\n' ' ')\" >> {self.log!r}\n"
+                "exit 1\n"
+            )
+        else:
+            mariadbd_body = textwrap.dedent(f'''\
+                #!/bin/sh
+                printf '%s\\n' "mariadbd:$(printf '%s' "$*" | tr '\\n' ' ')" >> {self.log!r}
+                SOCK=""
+                SKIP_NET=0
+                for a in "$@"; do
+                  case "$a" in
+                    --socket=*) SOCK="${{a#--socket=}}" ;;
+                    --skip-networking) SKIP_NET=1 ;;
+                  esac
+                done
+                if [ "$SKIP_NET" = "1" ]; then
+                  python3 -c 'import os, socket, sys, time
+                s = socket.socket(socket.AF_UNIX)
+                s.bind(sys.argv[1])
+                s.listen(1)
+                time.sleep(5)
+                ' "$SOCK" &
+                  wait $!
+                fi
+            ''')
+        with open(os.path.join(self.snap, "usr", "sbin", "mariadbd"), "w") as fh:
+            fh.write(mariadbd_body)
+        for tool in ("mariadb", "mariadb-admin"):
+            with open(os.path.join(self.snap, "usr", "bin", tool), "w") as fh:
+                fh.write(textwrap.dedent(f'''\
+                    #!/bin/sh
+                    printf '%s\\n' "{tool}:$(printf '%s' "$*" | tr '\\n' ' ')" >> {self.log!r}
+                    case "$*" in *shutdown*)
+                      SOCK=""
+                      PREV_S=0
+                      for a in "$@"; do
+                        if [ "$PREV_S" = "1" ]; then
+                          SOCK="$a"; PREV_S=0; continue
+                        fi
+                        case "$a" in
+                          -S) PREV_S=1 ;;
+                          --socket=*) SOCK="${{a#--socket=}}" ;;
+                        esac
+                      done
+                      [ -n "$SOCK" ] && rm -f "$SOCK" 2>/dev/null || true
+                    ;; esac
+                '''))
+        for p in (
+            os.path.join(self.snap, "usr", "bin", "mariadb-install-db"),
+            os.path.join(self.snap, "usr", "sbin", "mariadbd"),
+            os.path.join(self.snap, "usr", "bin", "mariadb"),
+            os.path.join(self.snap, "usr", "bin", "mariadb-admin"),
+        ):
+            os.chmod(p, 0o755)
+
+    def test_first_boot_merges_snap_defaults_before_bootstrap_common(self):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SNAP": self.snap, "SNAP_COMMON": self.common}
+        proc = subprocess.run([os.path.join(self.snap, "bin", "mariadb-wrapper")],
+                              env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cfg_path = os.path.join(self.common, "bench", "sites", "common_site_config.json")
+        self.assertTrue(os.path.isfile(cfg_path))
+        import json
+        with open(cfg_path) as fh:
+            cfg = json.load(fh)
+        for key in ("redis_cache", "redis_queue", "redis_socketio", "db_host", "db_port",
+                    "webserver_port", "socketio_port", "root_password", "db_socket"):
+            self.assertIn(key, cfg, cfg)
+        self.assertEqual(cfg["db_socket"], os.path.join(self.common, "run", "mysql.sock"))
+        self.assertEqual(os.stat(cfg_path).st_mode & 0o007, 0)
+        # Every invocation logged must start with --no-defaults.
+        lines = _read(self.log).splitlines()
+        self.assertEqual(len(lines), 5, lines)
+        for line in lines:
+            _, args = line.split(":", 1)
+            self.assertTrue(args.startswith("--no-defaults "), line)
+
+    def test_bootstrap_daemon_early_exit_fails_fast(self):
+        self._write_stubs(fail_bootstrap_daemon=True)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SNAP": self.snap, "SNAP_COMMON": self.common}
+        proc = subprocess.run([os.path.join(self.snap, "bin", "mariadb-wrapper")],
+                              env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("bootstrap mariadbd did not open", proc.stderr)
+
+
+class SnapCommonBehaviorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vybench-snap-common-")
+        self.snap = os.path.join(self.tmp, "snap")
+        self.common = os.path.join(self.tmp, "common")
+        self.src_bench = os.path.join(self.snap, "opt", "frappe-bench")
+        self.live_bench = os.path.join(self.common, "bench")
+        for d in (
+            os.path.join(self.snap, "bin"),
+            os.path.join(self.snap, "config"),
+            os.path.join(self.snap, "lib", "python"),
+            os.path.join(self.snap, "lib", "vybench"),
+            os.path.join(self.snap, "usr", "bin"),
+            os.path.join(self.src_bench, "apps", "frappe", "frappe", "commands"),
+            os.path.join(self.src_bench, "apps", "erpnext"),
+            os.path.join(self.src_bench, "env", "bin"),
+            os.path.join(self.src_bench, "env", "lib", "python3.14", "site-packages"),
+            os.path.join(self.src_bench, "sites", "assets"),
+            self.common,
+        ):
+            os.makedirs(d, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "snap", "local", "bin", "snap-common.sh"),
+                    os.path.join(self.snap, "bin", "snap-common.sh"))
+        shutil.copy(os.path.join(ROOT, "snap", "local", "bin", "bench-wrapper"),
+                    os.path.join(self.snap, "bin", "bench-wrapper"))
+        shutil.copy(os.path.join(ROOT, "snap", "local", "config", "common_site_config.json"),
+                    os.path.join(self.snap, "config", "common_site_config.json"))
+        shutil.copy(REVERT_PY, os.path.join(self.snap, "lib", "vybench", "revert_frappe_low_prio_patch.py"))
+        with open(os.path.join(self.src_bench, "sites", "apps.txt"), "w") as fh:
+            fh.write("frappe\nerpnext\n")
+        with open(os.path.join(self.src_bench, "Procfile"), "w") as fh:
+            fh.write("web: bench serve --port 8000\n")
+        os.symlink(sys.executable, os.path.join(self.src_bench, "env", "bin", "python3.14"))
+        with open(os.path.join(self.src_bench, "apps", "frappe", "frappe", "commands", "__init__.py"), "w") as fh:
+            fh.write(POPEN_DEVELOP)
+        if shutil.which("git"):
+            frappe_repo = os.path.join(self.src_bench, "apps", "frappe")
+            git = ["git", "-C", frappe_repo, "-c", "user.email=t@t", "-c", "user.name=t"]
+            subprocess.run(git[:3] + ["init", "-q"], check=True)
+            subprocess.run(git + ["add", "-A"], check=True)
+            subprocess.run(git + ["commit", "-qm", "init"], check=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_bash(self, script, extra_env=None, prepend_path=None):
+        env = {
+            "PATH": (prepend_path + ":" if prepend_path else "") + os.environ.get("PATH", "/usr/bin:/bin"),
+            "SNAP": self.snap,
+            "SNAP_COMMON": self.common,
+            "SNAP_INSTANCE_NAME": "vybench",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\n{script}"],
+            env=env, capture_output=True, text=True,
+        )
+
+    def test_sources_cleanly_under_set_euo_pipefail_with_minimal_env(self):
+        proc = self._run_bash('. "$SNAP/bin/snap-common.sh"\necho "OK:$PYTHONPATH"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), f"OK:{self.snap}/lib/python")
+
+    def test_strict_snap_root_routes_checks_via_as_daemon_and_preserves_apps(self):
+        stub_dir = os.path.join(self.tmp, "stubs")
+        os.makedirs(stub_dir)
+        log = os.path.join(self.tmp, "setpriv.log")
+        # Simulate strict snap running as root (`id -u` == 0), recording every
+        # `setpriv` call while passing commands through as current user.
+        with open(os.path.join(stub_dir, "id"), "w") as fh:
+            fh.write("#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 0; else /usr/bin/id \"$@\"; fi\n")
+        with open(os.path.join(stub_dir, "chown"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        with open(os.path.join(stub_dir, "snapctl"), "w") as fh:
+            fh.write("#!/bin/sh\necho production\n")
+        with open(os.path.join(stub_dir, "setpriv"), "w") as fh:
+            fh.write(textwrap.dedent(f'''\
+                #!/bin/sh
+                while [ $# -gt 0 ]; do
+                  case "$1" in --reuid=*|--regid=*|--clear-groups) shift ;; *) break ;; esac
+                done
+                printf '%s\\n' "$*" >> {log!r}
+                exec "$@"
+            '''))
+        for p in os.listdir(stub_dir):
+            os.chmod(os.path.join(stub_dir, p), 0o755)
+
+        # Pre-seed a materialised bench with custom apps.txt and root_password.
+        shutil.copytree(os.path.join(self.src_bench, "apps"), os.path.join(self.live_bench, "apps"), symlinks=True)
+        shutil.copytree(os.path.join(self.src_bench, "env"), os.path.join(self.live_bench, "env"), symlinks=True)
+        os.makedirs(os.path.join(self.live_bench, "sites", "assets"))
+        with open(os.path.join(self.live_bench, "sites", "apps.txt"), "w") as fh:
+            fh.write("frappe\nerpnext\nhrms\n")
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            fh.write('{"root_password": "keep-me", "bench_id": "vybench-default"}\n')
+
+        proc = self._run_bash(
+            '. "$SNAP/bin/snap-common.sh"\n'
+            'echo "BENCH_ROOT=$BENCH_ROOT"\n'
+            'bootstrap_common\n',
+            prepend_path=stub_dir,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"BENCH_ROOT={self.live_bench}", proc.stdout)
+        # apps.txt & common_site_config.json must NOT be clobbered.
+        self.assertEqual(_read(os.path.join(self.live_bench, "sites", "apps.txt")), "frappe\nerpnext\nhrms\n")
+        self.assertIn("keep-me", _read(os.path.join(self.live_bench, "sites", "common_site_config.json")))
+        # No self-loop symlinks created inside real directories.
+        for loop in ("apps/apps", "env/env", "sites/assets/assets"):
+            self.assertFalse(os.path.lexists(os.path.join(self.live_bench, loop)), loop)
+        # Verify daemon_test really went through setpriv.
+        setpriv_calls = _read(log)
+        self.assertIn(f"test -d {self.live_bench}/env", setpriv_calls)
+        self.assertIn(f"test -f {self.live_bench}/sites/apps.txt", setpriv_calls)
+
+    def test_materialise_and_repair_shebangs_elf_loops_metadata_procfile(self):
+        # Populate src_bench env/bin with python scripts, shell script, and ELF binary;
+        # and site-packages with .pth, __editable__.py, and direct_url.json.
+        bin_dir = os.path.join(self.src_bench, "env", "bin")
+        with open(os.path.join(bin_dir, "bench"), "w") as fh:
+            fh.write("#!/usr/bin/env python3\nprint('bench')\n")
+        with open(os.path.join(bin_dir, "gunicorn"), "w") as fh:
+            fh.write("#!/root/parts/frappe-bench/install/usr/bin/python3.14\nprint('g')\n")
+        with open(os.path.join(bin_dir, "activate"), "w") as fh:
+            fh.write("#!/bin/sh\nexport VENV=1\n")
+        uv_bytes = b"\x7fELF" + b"\x00#!/usr/bin/env python3\n" + os.urandom(64)
+        with open(os.path.join(bin_dir, "uv"), "wb") as fh:
+            fh.write(uv_bytes)
+        for p in ("bench", "gunicorn", "activate", "uv"):
+            os.chmod(os.path.join(bin_dir, p), 0o755)
+        with open(os.path.join(self.src_bench, "env", "pyvenv.cfg"), "w") as fh:
+            fh.write("home = /usr/bin\nexecutable = /usr/bin/python3.14\nbase-executable = /usr/bin/python3.14\n")
+        sp = os.path.join(self.src_bench, "env", "lib", "python3.14", "site-packages")
+        with open(os.path.join(sp, "frappe.pth"), "w") as fh:
+            fh.write("/snap/vybench/current/opt/frappe-bench/apps/frappe\n")
+        with open(os.path.join(sp, "__editable__.frappe.py"), "w") as fh:
+            fh.write("MAPPING = {'frappe': '/snap/vybench/current/opt/frappe-bench/apps/frappe/frappe'}\n")
+        with open(os.path.join(sp, "direct_url.json"), "w") as fh:
+            fh.write('{"url": "file:///snap/vybench/current/opt/frappe-bench/apps/frappe"}\n')
+
+        # Run materialise_bench, then plant stale self-loops + legacy patch and repair.
+        proc = self._run_bash('. "$SNAP/bin/snap-common.sh"\nmaterialise_bench "$LIVE_BENCH"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        live_bin = os.path.join(self.live_bench, "env", "bin")
+        self.assertEqual(_read(os.path.join(live_bin, "bench")).splitlines()[0], f"#!{live_bin}/python3")
+        self.assertEqual(_read(os.path.join(live_bin, "gunicorn")).splitlines()[0], f"#!{live_bin}/python3")
+        self.assertEqual(_read(os.path.join(live_bin, "activate")).splitlines()[0], "#!/bin/sh")
+        with open(os.path.join(live_bin, "uv"), "rb") as fh:
+            self.assertEqual(fh.read(), uv_bytes, "ELF binary must not be touched by shebang rewrite")
+
+        live_sp = os.path.join(self.live_bench, "env", "lib", "python3.14", "site-packages")
+        self.assertEqual(_read(os.path.join(live_sp, "frappe.pth")).strip(),
+                         os.path.join(self.live_bench, "apps", "frappe"))
+        self.assertIn(os.path.join(self.live_bench, "apps", "frappe"),
+                      _read(os.path.join(live_sp, "__editable__.frappe.py")))
+        self.assertIn(os.path.join(self.live_bench, "apps", "frappe"),
+                      _read(os.path.join(live_sp, "direct_url.json")))
+        self.assertIn(PTH_IMPORT, _read(os.path.join(live_sp, "_vybench_snap.pth")))
+        self.assertEqual(_read(os.path.join(self.live_bench, "Procfile")), "web: bench serve --port 8000\n")
+
+        # Now plant stale self-loop symlinks, edit Procfile, and apply legacy patch.
+        os.symlink("/snap/vybench/current/opt/frappe-bench/apps",
+                   os.path.join(self.live_bench, "apps", "apps"))
+        os.symlink("/snap/vybench/current/opt/frappe-bench/env",
+                   os.path.join(self.live_bench, "env", "env"))
+        with open(os.path.join(self.live_bench, "Procfile"), "w") as fh:
+            fh.write("web: custom-dev-server\n")
+        cmds_py = os.path.join(self.live_bench, "apps", "frappe", "frappe", "commands", "__init__.py")
+        patched_cmds = legacy_patch(_read(cmds_py))
+        with open(cmds_py, "w") as fh:
+            fh.write(patched_cmds)
+
+        proc2 = self._run_bash('. "$SNAP/bin/snap-common.sh"\nrepair_materialised_env "$LIVE_BENCH"')
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertFalse(os.path.lexists(os.path.join(self.live_bench, "apps", "apps")))
+        self.assertFalse(os.path.lexists(os.path.join(self.live_bench, "env", "env")))
+        self.assertTrue(os.path.isdir(os.path.join(self.live_bench, "apps", "frappe")))
+        self.assertEqual(_read(os.path.join(self.live_bench, "Procfile")), "web: custom-dev-server\n")
+        if shutil.which("git"):
+            status = subprocess.run(["git", "-C", os.path.join(self.live_bench, "apps", "frappe"),
+                                     "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(status, "")
+
+    def test_mysql_unix_port_cleared_for_postgres(self):
+        os.makedirs(os.path.join(self.live_bench, "sites"), exist_ok=True)
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            fh.write('{"db_type": "postgres"}\n')
+        proc = self._run_bash(
+            '. "$SNAP/bin/snap-common.sh"\necho "SOCK=${MYSQL_UNIX_PORT:-UNSET};PGHOST=${PGHOST:-UNSET}"',
+            extra_env={"MYSQL_UNIX_PORT": "/stale/mysql.sock"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "SOCK=UNSET;PGHOST=UNSET")
+
+        # Also via bench-wrapper when active bench is MariaDB, passing --db-type postgres.
+        with open(os.path.join(self.live_bench, "sites", "common_site_config.json"), "w") as fh:
+            fh.write('{"db_type": "mariadb"}\n')
+        os.makedirs(os.path.join(self.live_bench, "apps"), exist_ok=True)
+        os.makedirs(os.path.join(self.live_bench, "logs"), exist_ok=True)
+        os.makedirs(os.path.join(self.live_bench, "config", "pids"), exist_ok=True)
+        os.makedirs(os.path.join(self.live_bench, "env", "bin"), exist_ok=True)
+        with open(os.path.join(self.live_bench, "env", "bin", "python3.14"), "w") as fh:
+            fh.write("#!/bin/sh\nprintenv MYSQL_UNIX_PORT || echo UNSET\n")
+        with open(os.path.join(self.live_bench, "env", "bin", "bench"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(self.live_bench, "env", "bin", "python3.14"), 0o755)
+        os.chmod(os.path.join(self.live_bench, "env", "bin", "bench"), 0o755)
+
+        for args in (["new-site", "pg.localhost", "--db-type", "postgres"],
+                     ["new-site", "pg.localhost", "--db-type=postgres"]):
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    [os.path.join(self.snap, "bin", "bench-wrapper")] + args,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                         "SNAP": self.snap, "SNAP_COMMON": self.common,
+                         "SNAP_INSTANCE_NAME": "vybench"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "UNSET")
+
+    def test_export_user_runtime_dirs_confines_host_xdg(self):
+        user_common = os.path.join(self.tmp, "user_common")
+        os.makedirs(user_common)
+        proc = self._run_bash(
+            '. "$SNAP/bin/snap-common.sh"\n'
+            'export_user_runtime_dirs\n'
+            'printf "%s|%s|%s|%s\\n" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$UV_CACHE_DIR" "$PIP_CACHE_DIR"\n',
+            extra_env={
+                "SNAP_USER_COMMON": user_common,
+                "XDG_CACHE_HOME": "/home/alice/.cache",
+                "XDG_CONFIG_HOME": "/home/alice/.config",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.strip(),
+            f"{user_common}/.cache|{user_common}/.config|{user_common}/.cache/uv|{user_common}/.cache/pip",
+        )
+        # Paths already inside /tmp or SNAP_USER_COMMON are preserved.
+        proc2 = self._run_bash(
+            '. "$SNAP/bin/snap-common.sh"\n'
+            'export_user_runtime_dirs\n'
+            'printf "%s\\n" "$XDG_CACHE_HOME"\n',
+            extra_env={"SNAP_USER_COMMON": user_common, "XDG_CACHE_HOME": f"{user_common}/custom"},
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertEqual(proc2.stdout.strip(), f"{user_common}/custom")
+
+    def test_repair_preserves_python312_bench(self):
+        b = os.path.join(self.common, "bench-v15")
+        bin_dir = os.path.join(b, "env", "bin")
+        sp_312 = os.path.join(b, "env", "lib", "python3.12", "site-packages")
+        os.makedirs(bin_dir)
+        os.makedirs(sp_312)
+        os.makedirs(os.path.join(b, "sites"))
+        os.makedirs(os.path.join(b, "apps"))
+        with open(os.path.join(bin_dir, "python3.12"), "w") as fh:
+            fh.write("#!/bin/sh\necho py312\n")
+        os.chmod(os.path.join(bin_dir, "python3.12"), 0o755)
+        os.symlink("python3.12", os.path.join(bin_dir, "python3"))
+        os.symlink("python3.12", os.path.join(bin_dir, "python"))
+        pyvenv = os.path.join(b, "env", "pyvenv.cfg")
+        with open(pyvenv, "w") as fh:
+            fh.write("home = /usr/bin\nexecutable = /usr/bin/python3.12\nbase-executable = /usr/bin/python3.12\n")
+        with open(os.path.join(bin_dir, "bench"), "w") as fh:
+            fh.write("#!/usr/bin/env python3\nprint('v15')\n")
+        os.chmod(os.path.join(bin_dir, "bench"), 0o755)
+
+        proc = self._run_bash(
+            '. "$SNAP/bin/snap-common.sh"\n'
+            f'repair_materialised_env "{b}"\n'
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.lexists(os.path.join(bin_dir, "python3.14")))
+        self.assertEqual(os.readlink(os.path.join(bin_dir, "python3")), "python3.12")
+        self.assertEqual(os.readlink(os.path.join(bin_dir, "python")), "python3.12")
+        self.assertIn("python3.12", _read(pyvenv))
+        self.assertNotIn("python3.14", _read(pyvenv))
+        self.assertEqual(_read(os.path.join(bin_dir, "bench")).splitlines()[0], f"#!{bin_dir}/python3")
+        self.assertIn(PTH_IMPORT, _read(os.path.join(sp_312, "_vybench_snap.pth")))
 
 
 if __name__ == "__main__":

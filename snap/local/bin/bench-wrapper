@@ -34,6 +34,12 @@ if [ $# -eq 0 ] || [ "$1" = "help" ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; 
   [ $# -eq 0 ] || [ "$1" = "help" ] && exit 0
 fi
 
+# `bench init` creates a bench at the path it is given, must not run from inside
+# another one, and does not need write access to an existing $LIVE_BENCH.
+if [ "${1:-}" = "init" ]; then
+  run_as_daemon "$BENCH_PY" "$BENCH_CLI" "$@"
+fi
+
 require_bench_access "$@" || exit 1
 
 bootstrap_common
@@ -51,11 +57,25 @@ bootstrap_common
 #    bench (no DAC override). sudo vybench.bench would fail the same way the
 #    worker services did before run_as_daemon_in.
 #
-# `bench init` is the exception: it creates a bench at the path it is given and
-# must not run from inside another one.
-if [ "${1:-}" = "init" ]; then
-  run_as_daemon "$BENCH_PY" "$BENCH_CLI" "$@"
-fi
+# `bench new-site --db-type postgres` (or sqlite) falls back to MYSQL_UNIX_PORT
+# when --db-socket is omitted; on a default MariaDB bench snap-common.sh exports
+# it for MariaDB, so unset it whenever the user explicitly asks for another DB.
+_vb_prev=""
+for _vb_arg in "$@"; do
+  case "$_vb_prev" in
+    --db-type)
+      case "$_vb_arg" in
+        postgres|postgresql|sqlite) unset MYSQL_UNIX_PORT ;;
+      esac
+      ;;
+  esac
+  case "$_vb_arg" in
+    --db-type=postgres|--db-type=postgresql|--db-type=sqlite)
+      unset MYSQL_UNIX_PORT ;;
+  esac
+  _vb_prev="$_vb_arg"
+done
+unset _vb_prev _vb_arg
 
 # Normally this already runs as the invoking host user and run_as_daemon_in is a
 # plain cd+exec. It only drops privileges when someone runs `sudo vybench.bench`,

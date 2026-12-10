@@ -13,13 +13,7 @@ SNAP_NAME="${SNAP_INSTANCE_NAME:-vybench}"
 # Resolves LIVE_BENCH, the active bench, which the mode change applies to.
 . "$SNAP/bin/snap-common.sh"
 
-if [ -f "$SNAP/bin/postgres-wrapper" ]; then
-  DB_SVC="postgres"
-else
-  DB_SVC="mariadb"
-fi
-
-INFRA="$DB_SVC redis"
+INFRA="mariadb redis"
 
 # The managed application tier. In developer mode these stay off: a developer
 # bench runs `bench serve` (or `bench start`) by hand, in the foreground, so
@@ -53,22 +47,37 @@ if [ "$MODE" = "developer" ]; then
   bootstrap_common
   materialise_bench
 else
+  bootstrap_common
+  if daemon_test -d "$LIVE_BENCH/env" && ! daemon_test -L "$LIVE_BENCH/env"; then
+    repair_materialised_env "$LIVE_BENCH"
+  fi
   enable_svc "$APP"
 fi
 
 # developer_mode drives frappe itself: no asset caching, verbose errors, hooks
 # reloaded per request. Only writable once the bench has been bootstrapped.
 CFG="$LIVE_BENCH/sites/common_site_config.json"
-if [ -f "$CFG" ]; then
+if daemon_test -f "$CFG"; then
   if [ "$MODE" = "developer" ]; then DEV=1; else DEV=0; fi
   as_daemon "$SNAP/opt/frappe-bench/env/bin/python3.14" - "$CFG" "$DEV" <<'PYEOF' || true
-import json, sys
+import json, os, sys
 path, dev = sys.argv[1], int(sys.argv[2])
+st = os.stat(path)
 with open(path) as fh:
     cfg = json.load(fh)
 cfg["developer_mode"] = dev
-with open(path, "w") as fh:
-    json.dump(cfg, fh, indent=1)
+tmp = f"{path}.tmp.{os.getpid()}"
+try:
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=1)
+    os.chmod(tmp, st.st_mode & 0o7777)
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 PYEOF
 fi
 
@@ -85,6 +94,9 @@ fi
 NGINX=$(snapctl get nginx 2>/dev/null || true)
 if [ "$MODE" = "production" ] && [ "$NGINX" = "true" ]; then
   enable_svc "nginx"
+  snapctl restart "$SNAP_NAME.nginx" 2>/dev/null || true
+else
+  disable_svc "nginx"
 fi
 
 # Recycle the web daemon so a mode/bind change takes effect. Guarded: this hook

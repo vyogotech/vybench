@@ -90,6 +90,48 @@ PY
 assert_frappe_git_clean "after switching to developer mode"
 assert_shim_loaded
 
+BENCH_DIR="/var/snap/$SNAP_NAME/common/bench"
+echo "=== Verifying developer-mode bench layout, configs, and symlinks ==="
+sudo "$SNAP_NAME.bench" --help >/dev/null
+sudo test -f "$BENCH_DIR/Procfile" || { echo "::error::Procfile missing in $BENCH_DIR"; exit 1; }
+if sudo grep -q '^redis_cache:' "$BENCH_DIR/Procfile"; then
+  echo "::error::Procfile should not define redis_cache (managed by snap daemon)"
+  exit 1
+fi
+for loop in apps/apps env/env sites/assets/assets; do
+  if sudo test -L "$BENCH_DIR/$loop"; then
+    echo "::error::stale self-loop symlink $BENCH_DIR/$loop present"
+    exit 1
+  fi
+done
+if ! sudo head -1 "$BENCH_DIR/env/bin/bench" | grep -qx "#!$BENCH_DIR/env/bin/python3"; then
+  echo "::error::env/bin/bench shebang not rewritten to $BENCH_DIR/env/bin/python3"
+  sudo head -1 "$BENCH_DIR/env/bin/bench" || true
+  exit 1
+fi
+sudo "$SNAP_NAME.bench" --version >/dev/null
+if ! sudo grep -qx "$BENCH_DIR/apps/frappe" "$BENCH_DIR/env/lib/python3.14/site-packages/frappe.pth"; then
+  echo "::error::frappe.pth does not point at $BENCH_DIR/apps/frappe"
+  sudo cat "$BENCH_DIR/env/lib/python3.14/site-packages/frappe.pth" || true
+  exit 1
+fi
+
+echo "=== Verifying developer CLI tools inside snap confinement ==="
+# shellcheck disable=SC2016
+if ! sudo snap run --shell "$SNAP_NAME.bench" -c '
+  . "$SNAP/bin/snap-common.sh"
+  as_daemon bash -c '\''
+    for cmd in pkg-config psql pg_dump sqlite3 less tar file wkhtmltopdf node yarn uv; do
+      command -v "$cmd" >/dev/null || { echo "missing tool: $cmd"; exit 1; }
+    done
+    uv --version >/dev/null
+    python3 -c "import sys; assert sys.version_info[:2] == (3, 14), sys.version"
+  '\''
+'; then
+  echo "::error::developer toolchain check failed inside snap"
+  exit 1
+fi
+
 USER_NAME="${SUDO_USER:-${USER:-varun}}"
 echo "=== Adding current user ($USER_NAME) to snap_daemon group ==="
 sudo usermod -aG snap_daemon "$USER_NAME" 2>/dev/null || true
@@ -114,6 +156,20 @@ else
     sleep 2
   done
   [ -S "$DB_SOCK" ] || { echo "::error::MariaDB socket not ready after 120s"; exit 1; }
+fi
+
+sudo "$SNAP_NAME.bench" --version >/dev/null || true
+if ! sudo python3 - "$BENCH_DIR/sites/common_site_config.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg.get("db_type") != "postgres", cfg
+assert cfg.get("root_password"), "missing root_password"
+assert cfg.get("db_socket"), "missing db_socket"
+assert cfg.get("developer_mode") == 1, cfg
+PY
+then
+  echo "::error::common_site_config.json invalid after switching to developer mode"
+  exit 1
 fi
 
 echo "=== Creating test site (test.localhost) ==="
@@ -142,17 +198,52 @@ if ! echo "$INSTALLED_APPS" | grep -q "hrms"; then
   exit 1
 fi
 
+echo "=== Exercising developer bench workflows ==="
+sudo "$SNAP_NAME.bench" --site test.localhost migrate
+sudo "$SNAP_NAME.bench" --site test.localhost clear-cache
+sudo "$SNAP_NAME.bench" --site test.localhost mariadb -e "SELECT 1;"
+sudo "$SNAP_NAME.bench" --site test.localhost backup --with-files
+sudo "$SNAP_NAME.bench" --site test.localhost execute frappe.get_installed_apps
+sudo "$SNAP_NAME.bench" doctor
+
 assert_frappe_git_clean "after new-site, get-app and install-app"
 
 echo "=== Switching back to production mode ==="
 sudo snap set "$SNAP_NAME" mode=production
 
+echo "=== Verifying production mode preserves bench config and apps ==="
+if ! sudo grep -qx "hrms" "$BENCH_DIR/sites/apps.txt"; then
+  echo "::error::sites/apps.txt lost hrms after switching back to production mode"
+  exit 1
+fi
+if ! sudo python3 - "$BENCH_DIR/sites/common_site_config.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg.get("root_password"), "root_password lost in production mode"
+assert cfg.get("developer_mode") == 0, cfg
+PY
+then
+  echo "::error::common_site_config.json lost keys or developer_mode != 0 in production mode"
+  exit 1
+fi
+
 echo "=== Verifying services in production mode ==="
 sudo snap services "$SNAP_NAME"
 
 echo "=== Testing HTTP endpoint ==="
-sleep 5
-curl -sSf -H "Host: test.localhost" http://127.0.0.1:8000/ >/dev/null || curl -sSf http://127.0.0.1:8000/ >/dev/null || true
+HTTP_OK=false
+for _ in $(seq 1 15); do
+  if curl -sSf -H "Host: test.localhost" http://127.0.0.1:8000/ >/dev/null; then
+    HTTP_OK=true
+    break
+  fi
+  sleep 2
+done
+if [ "$HTTP_OK" != true ]; then
+  echo "::error::HTTP endpoint http://127.0.0.1:8000/ did not return 200 within 30s"
+  sudo snap logs -n 50 "$SNAP_NAME.web" || true
+  exit 1
+fi
 
 echo "=== Testing snap removal (uninstall) ==="
 sudo snap remove --purge "$SNAP_NAME"

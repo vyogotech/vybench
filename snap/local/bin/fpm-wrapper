@@ -61,9 +61,9 @@ if [ -d "$HOME/.fpm" ]; then
   fi
 fi
 
-BENCH="${VYBENCH_BENCH:-}"
-[ -z "$BENCH" ] && [ -L "$SNAP_COMMON/current-bench" ] && BENCH="$(readlink -f "$SNAP_COMMON/current-bench")"
-[ -z "$BENCH" ] && BENCH="$SNAP_COMMON/bench"
+BENCH="${LIVE_BENCH:-${VYBENCH_BENCH:-}}"
+[ -z "$BENCH" ] && [ -L "${SNAP_COMMON:-}/current-bench" ] && BENCH="$(readlink -f "${SNAP_COMMON:-}/current-bench")"
+[ -z "$BENCH" ] && BENCH="${SNAP_COMMON:-}/bench"
 
 # Dynamic FPM resolution: prefer writable dynamic binary in SNAP_COMMON or SNAP_USER_COMMON
 FPM_BIN="$SNAP/usr/bin/fpm"
