@@ -40,7 +40,10 @@ environment:
   # directory on LD_LIBRARY_PATH is ignored by the loader, so this is safe.
   PATH: $SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$SNAP/bin:$SNAP/opt/frappe-bench/env/bin:$PATH
   LD_LIBRARY_PATH: $SNAP/usr/lib/x86_64-linux-gnu:$SNAP/usr/lib/aarch64-linux-gnu:$SNAP/usr/lib:$SNAP/lib/x86_64-linux-gnu:$SNAP/lib/aarch64-linux-gnu:$SNAP/lib:$LD_LIBRARY_PATH
-  PYTHONPATH: $SNAP/opt/frappe-bench/apps/frappe:$SNAP/opt/frappe-bench/env/lib/python3.14/site-packages:$SNAP/lib/python
+  # $SNAP/lib/python first: it holds only the psutil confinement shim and its
+  # sitecustomize.py loader, which nothing else may shadow. Keep in sync with
+  # PYTHONPATH in snap/local/bin/snap-common.sh.
+  PYTHONPATH: $SNAP/lib/python:$SNAP/opt/frappe-bench/apps/frappe:$SNAP/opt/frappe-bench/env/lib/python3.14/site-packages
   MYSQL_UNIX_PORT: $SNAP_COMMON/run/mysql.sock
   LC_ALL: C.UTF-8
   LANG: C.UTF-8
@@ -429,7 +432,11 @@ parts:
       if [ -d "$SITE_PACKAGES" ]; then
         find "$SITE_PACKAGES" -type f \( -name "*.pth" -o -name "*.py" -o -name "*.egg-link" \) \
           -exec sed -i "s|$SNAPCRAFT_PART_INSTALL/opt/frappe-bench|/snap/vybench/current/opt/frappe-bench|g" {} + 2>/dev/null || true
-        printf '/snap/vybench/current/lib/python\n' > "$SITE_PACKAGES/_vybench_snap.pth"
+        # Load the psutil confinement shim (snap/local/lib/python) even when
+        # PYTHONPATH is cleared. The `import` line loads it directly, so this
+        # does not depend on our sitecustomize.py winning the module search.
+        # materialise_bench rewrites this file for developer-mode benches.
+        printf '/snap/vybench/current/lib/python\nimport _vybench_snap_shim\n' > "$SITE_PACKAGES/_vybench_snap.pth"
       fi
 
       # --- Replace the build-time common_site_config.json ---
@@ -475,6 +482,11 @@ parts:
 
       # Remove external symlinks created by pip/node/yarn across all apps that fail snapcraft validation
       find $SNAPCRAFT_PART_INSTALL/opt/frappe-bench/apps -type l -name "node_modules" -delete
+      # deadsnakes ships a stdlib sitecustomize.py (Ubuntu's apport hook) that
+      # cannot work inside the snap. Removing it also means the only
+      # sitecustomize any snap interpreter can find is ours in $SNAP/lib/python
+      # (the psutil confinement shim). The shim does not rely on this alone --
+      # _vybench_snap.pth imports it directly -- but keep the rm.
       rm -f $SNAPCRAFT_PART_INSTALL/usr/lib/python3.14/sitecustomize.py
 
       # Fail the build if any absolute build-tree or external symlinks remain in the snap

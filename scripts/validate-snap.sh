@@ -7,12 +7,16 @@
 # 3. Shebang lines in virtualenv executables
 # 4. pyvenv.cfg interpreter paths
 # 5. File permissions on executable wrappers
+# 6. MariaDB wrapper passes --no-defaults FIRST on every invocation (issue #4)
+# 7. psutil confinement shim shipped, first on PYTHONPATH, and imported by
+#    the venv's _vybench_snap.pth (issue #3)
 #
 # Usage:
 #   scripts/validate-snap.sh [DIR_OR_SNAP_FILE]
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET="${1:-}"
 
 if [ -z "$TARGET" ]; then
@@ -79,23 +83,45 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
     echo " [WARN] Missing snap_daemon system username"
   fi
 
-  # Check 5: MariaDB wrapper isolates from host /etc/mysql (--no-defaults)
+  # Check 5: MariaDB wrapper isolates from host /etc/mysql. --no-defaults is
+  # only honoured as the FIRST argument, so check position per invocation (a
+  # grep count would also count comments).
   SNAP_LOCAL="$(dirname "$TARGET")/local"
   MARIADB_WRAPPER="$SNAP_LOCAL/bin/mariadb-wrapper"
   if [ -f "$MARIADB_WRAPPER" ]; then
-    if [ "$(grep -c -- '--no-defaults' "$MARIADB_WRAPPER")" -ge 5 ]; then
-      echo " [PASS] mariadb-wrapper passes --no-defaults to isolate from host /etc/mysql"
+    if MDB_OUT="$(python3 -B "$SCRIPT_DIR/check-mariadb-no-defaults.py" --min 5 "$MARIADB_WRAPPER" 2>&1)"; then
+      echo " [PASS] mariadb-wrapper passes --no-defaults first on every MariaDB invocation"
     else
-      echo " [FAIL] mariadb-wrapper missing --no-defaults on MariaDB invocations"
+      echo " [FAIL] mariadb-wrapper does not isolate MariaDB from host /etc/mysql:"
+      printf '%s\n' "$MDB_OUT" | sed 's/^/        /'
       ERRORS=$((ERRORS + 1))
     fi
+  else
+    echo " [FAIL] $MARIADB_WRAPPER not found"
+    ERRORS=$((ERRORS + 1))
   fi
 
-  # Check 6: psutil confinement shim lives in sitecustomize.py, not apps/frappe edits
-  if grep -q 'PYTHONPATH:.*\$SNAP/lib/python' "$TARGET" && [ -f "$SNAP_LOCAL/lib/python/sitecustomize.py" ]; then
-    echo " [PASS] sitecustomize.py runtime shim configured on PYTHONPATH"
+  # Check 6: psutil confinement shim (issue #3) is wired up and shipped. It
+  # lives outside apps/frappe so the frappe git tree stays clean.
+  PYTHONPATH_LINE="$(grep -E '^[[:space:]]*PYTHONPATH:' "$TARGET" | head -1 | sed -E 's/^[[:space:]]*PYTHONPATH:[[:space:]]*//')"
+  if [ "${PYTHONPATH_LINE%%:*}" = '$SNAP/lib/python' ]; then
+    echo " [PASS] \$SNAP/lib/python is first on PYTHONPATH"
   else
-    echo " [FAIL] Missing \$SNAP/lib/python on PYTHONPATH or snap/local/lib/python/sitecustomize.py"
+    echo " [FAIL] \$SNAP/lib/python must be the FIRST PYTHONPATH entry (got: ${PYTHONPATH_LINE:-none})"
+    ERRORS=$((ERRORS + 1))
+  fi
+  for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py; do
+    if [ -f "$SNAP_LOCAL/$f" ]; then
+      echo " [PASS] snap/local/$f present"
+    else
+      echo " [FAIL] snap/local/$f missing"
+      ERRORS=$((ERRORS + 1))
+    fi
+  done
+  if grep -qF 'import _vybench_snap_shim' "$TARGET"; then
+    echo " [PASS] build-time _vybench_snap.pth imports the shim"
+  else
+    echo " [FAIL] snapcraft.yaml does not write 'import _vybench_snap_shim' into _vybench_snap.pth"
     ERRORS=$((ERRORS + 1))
   fi
 
@@ -168,14 +194,44 @@ if [ -d "$TARGET" ]; then
     fi
   fi
 
-  # Check 5: Primed/extracted snap includes wrapper shims
+  # Check 5: Primed/extracted snap ships the runtime shims (only meaningful
+  # where the wrappers part is present, i.e. prime/ or a built .snap -- not a
+  # single part's install dir).
   if [ -f "$TARGET/bin/mariadb-wrapper" ]; then
-    if [ -f "$TARGET/lib/python/sitecustomize.py" ]; then
-      echo " [PASS] lib/python/sitecustomize.py present in snap payload"
+    for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py; do
+      if [ -f "$TARGET/$f" ]; then
+        echo " [PASS] $f present in snap payload"
+      else
+        echo " [FAIL] Missing $f in snap payload"
+        ERRORS=$((ERRORS + 1))
+      fi
+    done
+    if MDB_OUT="$(python3 -B "$SCRIPT_DIR/check-mariadb-no-defaults.py" --min 5 "$TARGET/bin/mariadb-wrapper" 2>&1)"; then
+      echo " [PASS] shipped mariadb-wrapper passes --no-defaults first everywhere"
     else
-      echo " [FAIL] Missing lib/python/sitecustomize.py in snap payload"
+      echo " [FAIL] shipped mariadb-wrapper does not isolate from host /etc/mysql:"
+      printf '%s\n' "$MDB_OUT" | sed 's/^/        /'
       ERRORS=$((ERRORS + 1))
     fi
+  fi
+
+  # Check 6: the venv .pth loads the shim even without PYTHONPATH.
+  SNAP_PTH="$TARGET/opt/frappe-bench/env/lib/python3.14/site-packages/_vybench_snap.pth"
+  if [ -d "$(dirname "$SNAP_PTH")" ]; then
+    if [ -f "$SNAP_PTH" ] && grep -qx '/snap/vybench/current/lib/python' "$SNAP_PTH" \
+         && grep -qx 'import _vybench_snap_shim' "$SNAP_PTH"; then
+      echo " [PASS] _vybench_snap.pth adds lib/python and imports the shim"
+    else
+      echo " [FAIL] _vybench_snap.pth missing or incomplete:"
+      sed 's/^/        /' "$SNAP_PTH" 2>/dev/null || echo "        (file not found)"
+      ERRORS=$((ERRORS + 1))
+    fi
+  fi
+
+  # Check 7: no stdlib sitecustomize.py (deadsnakes' apport hook) ships. The
+  # shim no longer depends on this, but snapcraft.yaml removes it on purpose.
+  if [ -f "$TARGET/usr/lib/python3.14/sitecustomize.py" ]; then
+    echo " [WARN] usr/lib/python3.14/sitecustomize.py is present (expected snapcraft.yaml to remove it)"
   fi
 
   echo ""

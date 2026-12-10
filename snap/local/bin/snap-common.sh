@@ -63,7 +63,11 @@ export LD_LIBRARY_PATH="$SNAP/usr/lib/x86_64-linux-gnu:$SNAP/usr/lib/aarch64-lin
 # would fail with "cannot open magic file". `bench restore` calls file(1) on
 # every backup it restores. Guarded so a build without it is left alone.
 [ -f "$SNAP/usr/lib/file/magic.mgc" ] && export MAGIC="$SNAP/usr/lib/file/magic.mgc"
-export PYTHONPATH="$BENCH_ROOT/apps/frappe:$BENCH_ROOT/env/lib/python3.14/site-packages:$SNAP/lib/python"
+# $SNAP/lib/python goes FIRST: it holds only sitecustomize.py and
+# _vybench_snap_shim.py (the psutil confinement shim), and Python imports the
+# first sitecustomize it finds -- one in site-packages or apps/frappe must not
+# be able to shadow ours. Keep in sync with PYTHONPATH in snap/snapcraft.yaml.
+export PYTHONPATH="$SNAP/lib/python:$BENCH_ROOT/apps/frappe:$BENCH_ROOT/env/lib/python3.14/site-packages"
 # The socket lives OUTSIDE the data directory on purpose. The datadir holds the
 # actual database files and stays private to snap_daemon (0770); the socket
 # directory is world-traversable so any local user can connect without being
@@ -388,41 +392,42 @@ PYEOF
       PTH="$SP/${APP}.pth"
       daemon_test -f "$PTH" && as_daemon sed -i "s|/snap/${SNAP_NAME}/current/opt/frappe-bench/apps/${APP}|$B/apps/${APP}|g" "$PTH" 2>/dev/null || true
     done
-    # Register the snap runtime compatibility shims (sitecustomize.py) on the
-    # materialised venv's sys.path so invocations that clear PYTHONPATH still
-    # load the psutil nice/ionice confinement shim without touching apps/frappe.
-    as_daemon bash -c 'printf "%s\n" "$1" > "$2"' bash "$SNAP_STABLE/lib/python" "$SP/_vybench_snap.pth" 2>/dev/null || true
+    # Register the snap runtime compatibility shim on the materialised venv's
+    # sys.path so interpreters started with PYTHONPATH cleared still load the
+    # psutil nice/ionice confinement shim without touching apps/frappe. Line 1
+    # adds the directory; line 2 imports the shim directly, which does not
+    # depend on our sitecustomize.py winning the module search. Written to a
+    # temp file and renamed so a half-written .pth can never be left behind.
+    if ! as_daemon bash -c 'printf "%s\nimport _vybench_snap_shim\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' \
+         bash "$SNAP_STABLE/lib/python" "$SP/_vybench_snap.pth"; then
+      echo "WARNING: could not write $SP/_vybench_snap.pth; the psutil confinement shim" \
+           "will only load when PYTHONPATH includes $SNAP_STABLE/lib/python" >&2
+    fi
   fi
 
   # Older snap revisions patched apps/frappe/frappe/commands/__init__.py in
   # place to wrap set_low_prio() in try/except, leaving `git -C apps/frappe
-  # status` dirty. The confinement fix now lives in $SNAP/lib/python/sitecustomize.py
-  # outside all app repos; if a prior revision left that exact patch behind on
-  # this bench, restore the original lines so upgrades recover a clean git tree.
+  # status` dirty. The confinement fix now lives in $SNAP/lib/python outside
+  # all app repos; if a prior revision left that exact patch behind on this
+  # bench, restore the original lines so upgrades recover a clean git tree.
+  # The helper only ever reverts vybench's own patch (see its docstring) and
+  # reports, rather than hides, anything it cannot handle.
   FRAPPE_CMDS="$B/apps/frappe/frappe/commands/__init__.py"
+  REVERT_PY="$SNAP/lib/vybench/revert_frappe_low_prio_patch.py"
   if daemon_test -f "$FRAPPE_CMDS"; then
-    as_daemon "$SNAP/opt/frappe-bench/env/bin/python3.14" - "$FRAPPE_CMDS" <<'PYEOF' 2>/dev/null || true
-import re, sys
-path = sys.argv[1]
-try:
-    with open(path, "r") as f:
-        content = f.read()
-    pattern = (
-        r"(def set_low_prio\(\):)\n\t\ttry:"
-        r"(\n\t\t\timport psutil[\s\S]*?)"
-        r"\n\t\texcept Exception:\n\t\t\tpass(?=\n\s+proc\s*=)"
-    )
-    def unwrap_try(m):
-        lines = m.group(2).split("\n")
-        dedented = "\n".join(line[1:] if line.startswith("\t") else line for line in lines)
-        return m.group(1) + dedented
-    new_content = re.sub(pattern, unwrap_try, content)
-    if new_content != content:
-        with open(path, "w") as f:
-            f.write(new_content)
-except Exception:
-    pass
-PYEOF
+    if [ ! -f "$REVERT_PY" ]; then
+      echo "WARNING: $REVERT_PY missing from this snap; cannot check $FRAPPE_CMDS for the legacy patch" >&2
+    else
+      # `|| rc=$?` rather than a bare call + $?: callers may run under set -e.
+      local rc=0
+      as_daemon "$SNAP/opt/frappe-bench/env/bin/python3.14" -I "$REVERT_PY" "$FRAPPE_CMDS" || rc=$?
+      case "$rc" in
+        0) ;;
+        2) ;;  # helper already printed a warning; the file was left as-is
+        *) echo "WARNING: could not check/restore $FRAPPE_CMDS (exit $rc);" \
+                "run 'git -C $B/apps/frappe status' to inspect" >&2 ;;
+      esac
+    fi
   fi
 
 

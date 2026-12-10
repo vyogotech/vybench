@@ -87,7 +87,7 @@ jobs:
       - name: Install tooling
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck rpm python3-yaml python3-packaging
+          sudo apt-get install -y -qq shellcheck rpm python3-yaml python3-packaging python3-psutil
 
       # Workflow expressions and contexts are not validated until a run happens,
       # and a bad matrix expression can silently produce ZERO jobs rather than an

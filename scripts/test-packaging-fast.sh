@@ -83,67 +83,27 @@ sys.exit(1) if missing else None\""
 
 try "nginx template has not drifted" "$ROOT/scripts/check-nginx-template-drift.sh"
 
-# Snap and Homebrew MariaDB wrappers must pass --no-defaults on all 5 MariaDB
-# invocations (mariadb-install-db, bootstrap mariadbd, mariadb, mariadb-admin,
-# and exec mariadbd) so host /etc/mysql/mariadb.conf.d/provider_*.cnf or my.cnf
-# cannot leak into the isolated server on WSL2 / non-AppArmor / macOS hosts.
-try "snap mariadb-wrapper isolates from host my.cnf (--no-defaults)" \
-    "test \"\$(grep -c -- '--no-defaults' '$ROOT/snap/local/bin/mariadb-wrapper')\" -ge 5"
-try "brew vybench-mariadb-wrapper isolates from host my.cnf (--no-defaults)" \
-    "test \"\$(grep -c -- '--no-defaults' '$ROOT/brew/libexec/vybench-mariadb-wrapper')\" -ge 5"
+# Snap and Homebrew MariaDB wrappers must pass --no-defaults as the FIRST
+# argument of every MariaDB invocation (mariadb-install-db, bootstrap mariadbd,
+# mariadb, mariadb-admin, exec mariadbd) so host /etc/mysql/mariadb.conf.d/
+# provider_*.cnf or my.cnf cannot leak into the isolated server on WSL2 /
+# non-AppArmor / macOS hosts (issue #4). A grep count cannot check this: it
+# counts comments and cannot see argument position.
+try "snap mariadb-wrapper isolates from host my.cnf (--no-defaults first)" \
+    "python3 -B '$ROOT/scripts/check-mariadb-no-defaults.py' --min 5 '$ROOT/snap/local/bin/mariadb-wrapper'"
+try "brew vybench-mariadb-wrapper isolates from host my.cnf (--no-defaults first)" \
+    "python3 -B '$ROOT/scripts/check-mariadb-no-defaults.py' --min 5 '$ROOT/brew/libexec/vybench-mariadb-wrapper'"
 
-try "snapcraft.yaml puts \$SNAP/lib/python on PYTHONPATH" \
-    "grep -q 'PYTHONPATH:.*\\\$SNAP/lib/python' '$ROOT/snap/snapcraft.yaml'"
-try "snap-common.sh puts \$SNAP/lib/python on PYTHONPATH" \
-    "grep -q 'PYTHONPATH=.*\\\$SNAP/lib/python' '$ROOT/snap/local/bin/snap-common.sh'"
-try "snap-common.sh does not mutate apps/frappe commands/__init__.py" \
-    "! grep -qw 'wrap_try' '$ROOT/snap/local/bin/snap-common.sh'"
-try "sitecustomize.py catches psutil AccessDenied/OSError cleanly" \
-    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH='$ROOT/snap/local/lib/python' python3 - <<'PY'
-import os, subprocess, sys, tempfile
-
-# 1. psutil must not be imported eagerly at Python startup
-assert 'psutil' not in sys.modules, 'psutil was eagerly imported by sitecustomize'
-
-# 2. Fake psutil module imported via normal import mechanism (triggers MetaPathFinder)
-with tempfile.TemporaryDirectory() as d:
-    with open(os.path.join(d, 'psutil.py'), 'w') as fh:
-        fh.write('''
-class Error(Exception): pass
-class AccessDenied(Error): pass
-class Process:
-    def nice(self, value=None):
-        if value is None:
-            return 0
-        raise AccessDenied('blocked by seccomp')
-    def ionice(self, ioclass=None, value=None):
-        if ioclass is None:
-            if value is not None:
-                raise ValueError('ioclass required')
-            return (2, 4)
-        raise AccessDenied('ioprio_set blocked')
-''')
-    sys.path.insert(0, d)
-    import psutil
-    p = psutil.Process()
-    assert p.nice() == 0
-    assert p.nice(19) is None
-    assert p.ionice() == (2, 4)
-    assert p.ionice(3) is None
-    assert p.ionice(2, 7) is None
-    try:
-        p.ionice(None, 2)
-        raise AssertionError('expected ValueError')
-    except ValueError:
-        pass
-    # Simulate frappe.commands.popen preexec_fn
-    def set_low_prio():
-        import psutil as ps
-        ps.Process().nice(19)
-        ps.Process().ionice(3)
-    rc = subprocess.call([sys.executable, '-c', 'pass'], preexec_fn=set_low_prio)
-    assert rc == 0, f'expected rc=0, got {rc}'
-PY"
+# Snap runtime Python: the psutil confinement shim (issue #3), the legacy
+# frappe-patch revert helper, the MariaDB checker's own negative tests, and the
+# PYTHONPATH/.pth wiring. Output is shown on failure -- a bare FAIL line for a
+# 26-test suite would send whoever hits it digging.
+if out=$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$ROOT/scripts/tests/test_snap_runtime.py" 2>&1); then
+  ok "snap runtime shims + revert helper + mariadb checker ($(printf '%s\n' "$out" | grep -Eo 'Ran [0-9]+ tests' || echo 'unit tests'))"
+else
+  bad "snap runtime shims + revert helper + mariadb checker" "see output below"
+  printf '%s\n' "$out" | tail -40 | sed 's/^/        /'
+fi
 
 echo "==> synthetic payload"
 # Minimal tree containing exactly what the stager asserts, and nothing else.

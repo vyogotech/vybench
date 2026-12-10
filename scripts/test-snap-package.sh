@@ -37,13 +37,58 @@ done
 echo "=== Switching to developer mode ==="
 sudo snap set "$SNAP_NAME" mode=developer
 
-echo "=== Verifying apps/frappe has clean git working tree (issue #3) ==="
-FRAPPE_DIRTY=$(sudo git -c safe.directory='*' -C "/var/snap/$SNAP_NAME/common/bench/apps/frappe" status --porcelain || true)
-if [ -n "$FRAPPE_DIRTY" ]; then
-  echo "::error::apps/frappe has uncommitted modifications after switching to developer mode:"
-  echo "$FRAPPE_DIRTY"
-  exit 1
-fi
+FRAPPE_REPO="/var/snap/$SNAP_NAME/common/bench/apps/frappe"
+
+# apps/frappe must be a real git checkout with nothing modified (issue #3). An
+# unreadable or missing repo is a failure, not a pass: `git status` erroring
+# out produces empty output, which would otherwise look exactly like "clean".
+assert_frappe_git_clean() {
+  local when="$1" dirty
+  echo "=== Verifying apps/frappe has a clean git working tree ($when) ==="
+  if ! sudo git -c safe.directory='*' -C "$FRAPPE_REPO" rev-parse --git-dir >/dev/null; then
+    echo "::error::$FRAPPE_REPO is not a readable git repository ($when)"
+    exit 1
+  fi
+  if ! dirty=$(sudo git -c safe.directory='*' -C "$FRAPPE_REPO" status --porcelain); then
+    echo "::error::git status failed in $FRAPPE_REPO ($when)"
+    exit 1
+  fi
+  if [ -n "$dirty" ]; then
+    echo "::error::apps/frappe has uncommitted modifications ($when):"
+    echo "$dirty"
+    sudo git -c safe.directory='*' -C "$FRAPPE_REPO" --no-pager diff | head -60
+    exit 1
+  fi
+}
+
+# The psutil confinement shim must actually be live inside the snap, both via
+# PYTHONPATH (the normal path) and via the venv's _vybench_snap.pth alone (for
+# anything that clears PYTHONPATH). `snap run --shell` gives the bench app's
+# real environment and confinement.
+assert_shim_loaded() {
+  local mode
+  echo "=== Verifying psutil confinement shim is loaded inside the snap ==="
+  for mode in pythonpath pth-only; do
+    # The probe arrives on stdin, so no quoting has to survive sudo + snap run.
+    # shellcheck disable=SC2016  # $SNAP expands inside the snap's own shell
+    if ! sudo snap run --shell "$SNAP_NAME.bench" -c \
+         'if [ "$1" = pth-only ]; then unset PYTHONPATH; fi; exec "$SNAP/opt/frappe-bench/env/bin/python3.14" -' \
+         sh "$mode" <<'PY'
+import sys
+assert "_vybench_snap_shim" in sys.modules, ("shim not loaded", sys.path)
+import psutil
+assert getattr(psutil.Process, "_vybench_low_prio_patched", False), "psutil not patched"
+print("shim ok")
+PY
+    then
+      echo "::error::psutil shim not loaded inside the snap (mode: $mode)"
+      exit 1
+    fi
+  done
+}
+
+assert_frappe_git_clean "after switching to developer mode"
+assert_shim_loaded
 
 USER_NAME="${SUDO_USER:-${USER:-varun}}"
 echo "=== Adding current user ($USER_NAME) to snap_daemon group ==="
@@ -96,6 +141,8 @@ if ! echo "$INSTALLED_APPS" | grep -q "hrms"; then
   echo "::error::hrms was not found in installed apps!"
   exit 1
 fi
+
+assert_frappe_git_clean "after new-site, get-app and install-app"
 
 echo "=== Switching back to production mode ==="
 sudo snap set "$SNAP_NAME" mode=production
