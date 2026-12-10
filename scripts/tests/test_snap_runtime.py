@@ -32,6 +32,7 @@ import unittest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 SHIM_DIR = os.path.join(ROOT, "snap", "local", "lib", "python")
 REVERT_PY = os.path.join(ROOT, "snap", "local", "lib", "vybench", "revert_frappe_low_prio_patch.py")
+MATERIALISE_PY = os.path.join(ROOT, "snap", "local", "lib", "vybench", "materialise_tree.py")
 CHECKER = os.path.join(ROOT, "scripts", "check-mariadb-no-defaults.py")
 SNAP_WRAPPER = os.path.join(ROOT, "snap", "local", "bin", "mariadb-wrapper")
 BREW_WRAPPER = os.path.join(ROOT, "brew", "libexec", "vybench-mariadb-wrapper")
@@ -540,6 +541,7 @@ class WiringTests(unittest.TestCase):
     def test_shim_files_present(self):
         for rel in ("lib/python/sitecustomize.py", "lib/python/_vybench_snap_shim.py",
                     "lib/vybench/revert_frappe_low_prio_patch.py",
+                    "lib/vybench/materialise_tree.py",
                     "bin/mariadb", "bin/mariadb-dump"):
             self.assertTrue(os.path.isfile(os.path.join(ROOT, "snap", "local", rel)), rel)
 
@@ -550,6 +552,8 @@ class WiringTests(unittest.TestCase):
         self.assertIn("after: [mariadb, redis]", sc)
         self.assertIn("restart-delay: 5s", sc)
         self.assertIn("pyconfig.h", sc)
+        self.assertIn("shared-memory:\n    private: true", sc)
+        self.assertIn("plugs: [network, network-bind, home, removable-media, shared-memory]", sc)
 
 
 class ClientIsolationTests(unittest.TestCase):
@@ -720,8 +724,9 @@ class MariaDBWrapperFirstBootTests(unittest.TestCase):
         with open(cfg_path) as fh:
             cfg = json.load(fh)
         for key in ("redis_cache", "redis_queue", "redis_socketio", "db_host", "db_port",
-                    "webserver_port", "socketio_port", "root_password", "db_socket"):
+                    "webserver_port", "socketio_port", "root_login", "root_password", "db_socket"):
             self.assertIn(key, cfg, cfg)
+        self.assertEqual(cfg["root_login"], "root")
         self.assertEqual(cfg["db_socket"], os.path.join(self.common, "run", "mysql.sock"))
         self.assertEqual(os.stat(cfg_path).st_mode & 0o007, 0)
         pw_path = os.path.join(self.common, "mariadb", "root_password")
@@ -773,6 +778,7 @@ class SnapCommonBehaviorTests(unittest.TestCase):
         shutil.copy(os.path.join(ROOT, "snap", "local", "config", "common_site_config.json"),
                     os.path.join(self.snap, "config", "common_site_config.json"))
         shutil.copy(REVERT_PY, os.path.join(self.snap, "lib", "vybench", "revert_frappe_low_prio_patch.py"))
+        shutil.copy(MATERIALISE_PY, os.path.join(self.snap, "lib", "vybench", "materialise_tree.py"))
         with open(os.path.join(self.src_bench, "sites", "apps.txt"), "w") as fh:
             fh.write("frappe\nerpnext\n")
         with open(os.path.join(self.src_bench, "Procfile"), "w") as fh:
@@ -856,7 +862,9 @@ class SnapCommonBehaviorTests(unittest.TestCase):
         # No self-loop symlinks created inside real directories.
         for loop in ("apps/apps", "env/env", "sites/assets/assets"):
             self.assertFalse(os.path.lexists(os.path.join(self.live_bench, loop)), loop)
-        # Verify daemon_test really went through setpriv.
+        # Verify daemon_test really went through setpriv and FPM config was seeded.
+        self.assertTrue(os.path.isfile(os.path.join(self.common, ".fpm", "config.json")))
+        self.assertIn("https://fpm.vyogo.tech", _read(os.path.join(self.common, ".fpm", "config.json")))
         setpriv_calls = _read(log)
         self.assertIn(f"test -d {self.live_bench}/env", setpriv_calls)
         self.assertIn(f"test -f {self.live_bench}/sites/apps.txt", setpriv_calls)
@@ -929,6 +937,187 @@ class SnapCommonBehaviorTests(unittest.TestCase):
             status = subprocess.run(["git", "-C", os.path.join(self.live_bench, "apps", "frappe"),
                                      "status", "--porcelain"], capture_output=True, text=True, check=True).stdout
             self.assertEqual(status, "")
+
+    def test_materialise_bench_atomic_permissions_recovery_and_rollback(self):
+        # Seed relative asset symlink, empty file, executable and plain file.
+        os.symlink("../../apps/frappe/frappe/public",
+                   os.path.join(self.src_bench, "sites", "assets", "frappe"))
+        empty_py = os.path.join(self.src_bench, "apps", "erpnext", "__init__.py")
+        open(empty_py, "w").close()
+        os.chmod(empty_py, 0o644)
+        helper_sh = os.path.join(self.src_bench, "apps", "erpnext", "run.sh")
+        with open(helper_sh, "w") as fh:
+            fh.write("#!/bin/sh\necho ok\n")
+        os.chmod(helper_sh, 0o755)
+        with open(os.path.join(self.src_bench, "env", "pyvenv.cfg"), "w") as fh:
+            fh.write("home = /usr/bin\nexecutable = /usr/bin/python3.14\n")
+        sp = os.path.join(self.src_bench, "env", "lib", "python3.14", "site-packages")
+        dist_info = os.path.join(sp, "frappe-16.0.0.dist-info")
+        os.makedirs(dist_info, exist_ok=True)
+        with open(os.path.join(dist_info, "direct_url.json"), "w") as fh:
+            fh.write('{"url": "file:///snap/vybench/current/opt/frappe-bench/apps/frappe"}\n')
+
+        # Simulate a half-copied env/ left behind by an interrupted GNU `cp -a`
+        # (mode 0700 and missing pyvenv.cfg), plus production symlink for apps/.
+        os.makedirs(os.path.join(self.live_bench, "env", "partial"), exist_ok=True)
+        os.chmod(os.path.join(self.live_bench, "env"), 0o700)
+        os.symlink(os.path.join(self.src_bench, "apps"),
+                   os.path.join(self.live_bench, "apps"))
+        os.makedirs(os.path.join(self.live_bench, "sites"), exist_ok=True)
+        os.symlink(os.path.join(self.src_bench, "sites", "assets"),
+                   os.path.join(self.live_bench, "sites", "assets"))
+
+        proc = self._run_bash('. "$SNAP/bin/snap-common.sh"\nmaterialise_bench "$LIVE_BENCH"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Incomplete env/ replaced completely; no staging or backup dirs remain.
+        self.assertTrue(os.path.isfile(os.path.join(self.live_bench, "env", "pyvenv.cfg")))
+        self.assertFalse(os.path.exists(os.path.join(self.live_bench, "env", "partial")))
+        for leftover in os.listdir(self.live_bench):
+            self.assertFalse(
+                leftover.endswith((".materialising", ".old"))
+                or ".vybench-tmp." in leftover
+                or ".vybench-old." in leftover,
+                leftover,
+            )
+
+        # Single-pass modes: ug+rwX,o-rwx (0770 on dirs/executables, 0660 on plain files).
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.live_bench, "apps", "erpnext")).st_mode) & 0o777, 0o770)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.live_bench, "apps", "erpnext", "__init__.py")).st_mode), 0o660)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.live_bench, "apps", "erpnext", "run.sh")).st_mode), 0o770)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.live_bench, "Procfile")).st_mode), 0o660)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(os.path.join(self.live_bench, "env", "lib", "python3.14",
+                                              "site-packages", "_vybench_snap.pth")).st_mode),
+            0o660,
+        )
+        # Relative asset symlink preserved as symlink and dist-info direct_url.json rewritten.
+        live_asset = os.path.join(self.live_bench, "sites", "assets", "frappe")
+        self.assertTrue(os.path.islink(live_asset))
+        self.assertEqual(os.readlink(live_asset), "../../apps/frappe/frappe/public")
+        self.assertIn(
+            os.path.join(self.live_bench, "apps", "frappe"),
+            _read(os.path.join(self.live_bench, "env", "lib", "python3.14", "site-packages",
+                               "frappe-16.0.0.dist-info", "direct_url.json")),
+        )
+
+        # Atomicity on copy failure: if a source file cannot be read, the existing
+        # symlink target must remain untouched and staging directory cleaned up.
+        if os.geteuid() != 0:
+            bad_src = os.path.join(self.tmp, "bad-src")
+            os.makedirs(bad_src)
+            secret = os.path.join(bad_src, "unreadable.txt")
+            with open(secret, "w") as fh:
+                fh.write("nope")
+            os.chmod(secret, 0o000)
+            try:
+                target_link = os.path.join(self.live_bench, "keep-link")
+                os.symlink(os.path.join(self.src_bench, "apps"), target_link)
+                fail_proc = self._run_bash(
+                    f'. "$SNAP/bin/snap-common.sh"\n_vb_atomic_materialise_tree {bad_src!r} {target_link!r}'
+                )
+            finally:
+                os.chmod(secret, 0o600)
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertTrue(os.path.islink(target_link))
+            for leftover in os.listdir(self.live_bench):
+                self.assertFalse(leftover.startswith(".keep-link."), leftover)
+
+    def test_materialise_apps_links_node_modules_packages_and_keeps_writable_surfaces(self):
+        # Populate apps/frappe/node_modules with top-level pkg, @scoped pkg,
+        # .bin symlink, .vite-temp dir, and .yarn-integrity file.
+        nm = os.path.join(self.src_bench, "apps", "frappe", "node_modules")
+        os.makedirs(os.path.join(nm, "esbuild", "bin"), exist_ok=True)
+        with open(os.path.join(nm, "esbuild", "package.json"), "w") as fh:
+            fh.write('{"name": "esbuild"}\n')
+        os.makedirs(os.path.join(nm, "@vue", "compiler-sfc"), exist_ok=True)
+        with open(os.path.join(nm, "@vue", "compiler-sfc", "index.js"), "w") as fh:
+            fh.write("module.exports = {};\n")
+        os.makedirs(os.path.join(nm, ".bin"), exist_ok=True)
+        os.symlink("../esbuild/bin/esbuild", os.path.join(nm, ".bin", "esbuild"))
+        os.makedirs(os.path.join(nm, ".vite-temp"), exist_ok=True)
+        with open(os.path.join(nm, ".vite-temp", "cfg.mjs"), "w") as fh:
+            fh.write("export default {};\n")
+        with open(os.path.join(nm, ".yarn-integrity"), "w") as fh:
+            fh.write('{"topLevelPatterns": []}\n')
+
+        # Plant stale staging dir to ensure clean_stale_staging removes it.
+        os.makedirs(os.path.join(self.live_bench, ".apps.vybench-tmp.999999"), exist_ok=True)
+
+        proc = self._run_bash('. "$SNAP/bin/snap-common.sh"\nmaterialise_bench "$LIVE_BENCH"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.live_bench, ".apps.vybench-tmp.999999")))
+
+        live_nm = os.path.join(self.live_bench, "apps", "frappe", "node_modules")
+        # node_modules, @vue, .bin, .vite-temp are real writable directories; .yarn-integrity is a real file.
+        for real_dir in (live_nm, os.path.join(live_nm, "@vue"),
+                         os.path.join(live_nm, ".bin"), os.path.join(live_nm, ".vite-temp")):
+            self.assertTrue(os.path.isdir(real_dir), real_dir)
+            self.assertFalse(os.path.islink(real_dir), real_dir)
+        self.assertFalse(os.path.islink(os.path.join(live_nm, ".yarn-integrity")))
+        self.assertTrue(os.path.islink(os.path.join(live_nm, ".bin", "esbuild")))
+
+        # Top-level and @scoped packages are symlinks into squashfs src_bench.
+        self.assertTrue(os.path.islink(os.path.join(live_nm, "esbuild")))
+        self.assertEqual(os.readlink(os.path.join(live_nm, "esbuild")),
+                         os.path.join(nm, "esbuild"))
+        self.assertTrue(os.path.islink(os.path.join(live_nm, "@vue", "compiler-sfc")))
+        self.assertEqual(os.readlink(os.path.join(live_nm, "@vue", "compiler-sfc")),
+                         os.path.join(nm, "@vue", "compiler-sfc"))
+
+        # Helper fallback when copy_file_range raises EPERM (e.g. strict seccomp).
+        mod = _load(MATERIALISE_PY, "materialise_tree_test")
+        orig_cfr = getattr(mod.os, "copy_file_range", None)
+        mod._USE_CFR = True
+
+        def _deny_cfr(*_a, **_kw):
+            raise PermissionError(1, "Operation not permitted")
+
+        try:
+            mod.os.copy_file_range = _deny_cfr
+            cfr_src = os.path.join(self.tmp, "cfr-src")
+            cfr_dst = os.path.join(self.tmp, "cfr-dst")
+            os.makedirs(cfr_src)
+            payload = b"hello-seccomp-fallback\n" * 100
+            with open(os.path.join(cfr_src, "data.bin"), "wb") as fh:
+                fh.write(payload)
+            mod.materialise_tree("real", cfr_src, cfr_src, cfr_dst)
+            with open(os.path.join(cfr_dst, "data.bin"), "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+        finally:
+            if orig_cfr is not None:
+                mod.os.copy_file_range = orig_cfr
+
+        # kind="env" keeps directories, bin scripts, .pth, and .dist-info real/writable
+        # while symlinking read-only site-packages library files and bin/uv.
+        env_src = os.path.join(self.tmp, "env-src")
+        env_dst = os.path.join(self.tmp, "env-dst")
+        os.makedirs(os.path.join(env_src, "bin"))
+        sp_src = os.path.join(env_src, "lib", "python3.14", "site-packages")
+        os.makedirs(os.path.join(sp_src, "demo_lib", "__pycache__"))
+        os.makedirs(os.path.join(sp_src, "demo_lib-1.0.dist-info"))
+        with open(os.path.join(env_src, "pyvenv.cfg"), "w") as fh:
+            fh.write("home = /usr/bin\n")
+        with open(os.path.join(env_src, "bin", "pip"), "w") as fh:
+            fh.write("#!/usr/bin/python3\n")
+        with open(os.path.join(env_src, "bin", "uv"), "wb") as fh:
+            fh.write(b"\x7fELFuv")
+        with open(os.path.join(sp_src, "demo.pth"), "w") as fh:
+            fh.write("/opt/demo\n")
+        with open(os.path.join(sp_src, "demo_lib", "__init__.py"), "w") as fh:
+            fh.write("X = 1\n")
+        with open(os.path.join(sp_src, "demo_lib-1.0.dist-info", "RECORD"), "w") as fh:
+            fh.write("demo_lib/__init__.py,,\n")
+        mod.materialise_tree("env", env_src, env_src, env_dst)
+        sp_dst = os.path.join(env_dst, "lib", "python3.14", "site-packages")
+        self.assertFalse(os.path.islink(os.path.join(env_dst, "pyvenv.cfg")))
+        self.assertFalse(os.path.islink(os.path.join(env_dst, "bin", "pip")))
+        self.assertTrue(os.path.islink(os.path.join(env_dst, "bin", "uv")))
+        self.assertFalse(os.path.islink(os.path.join(sp_dst, "demo.pth")))
+        self.assertFalse(os.path.islink(os.path.join(sp_dst, "demo_lib")))
+        self.assertFalse(os.path.islink(os.path.join(sp_dst, "demo_lib", "__pycache__")))
+        self.assertFalse(os.path.islink(os.path.join(sp_dst, "demo_lib-1.0.dist-info", "RECORD")))
+        self.assertTrue(os.path.islink(os.path.join(sp_dst, "demo_lib", "__init__.py")))
 
     def test_mysql_unix_port_cleared_for_postgres(self):
         os.makedirs(os.path.join(self.live_bench, "sites"), exist_ok=True)
@@ -1353,6 +1542,7 @@ class DatastoreComponentTests(unittest.TestCase):
         shutil.copy(os.path.join(ROOT, "snap", "local", "config", "common_site_config.json"),
                     os.path.join(self.snap, "config", "common_site_config.json"))
         shutil.copy(REVERT_PY, os.path.join(self.snap, "lib", "vybench", "revert_frappe_low_prio_patch.py"))
+        shutil.copy(MATERIALISE_PY, os.path.join(self.snap, "lib", "vybench", "materialise_tree.py"))
         with open(os.path.join(self.src_bench, "sites", "apps.txt"), "w") as fh:
             fh.write("frappe\n")
         os.symlink(sys.executable, os.path.join(self.src_bench, "env", "bin", "python3.14"))
@@ -1802,6 +1992,35 @@ class DatastoreComponentTests(unittest.TestCase):
         self.assertNotEqual(p_upd.returncode, 0)
         self.assertIn("SHA-256 mismatch", p_upd.stderr)
         self.assertFalse(os.path.exists(os.path.join(user_common, "bin", "fpm")))
+
+    def test_configure_developer_mode_materialises_and_roundtrips_to_production(self):
+        # Initial production configure creates symlinks into squashfs.
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.islink(os.path.join(self.live_bench, "apps")))
+        self.assertTrue(os.path.islink(os.path.join(self.live_bench, "env")))
+
+        # Switch to developer mode: stops app tier, materialises apps/env/assets, sets developer_mode=1.
+        self._set_cfg(mode="developer")
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("stop --disable vybench.web", log)
+        self.assertIn("stop --disable vybench.nginx", log)
+        self.assertIn("stop --disable vybench.watch", log)
+        for rel in ("apps", "env", os.path.join("sites", "assets")):
+            p = os.path.join(self.live_bench, rel)
+            self.assertTrue(os.path.isdir(p), rel)
+            self.assertFalse(os.path.islink(p), rel)
+        self.assertEqual(self._bench_cfg().get("developer_mode"), 1)
+
+        # Round-trip back to production: preserves materialised trees, sets developer_mode=0.
+        self._set_cfg(mode="production")
+        proc, log = self._run_configure()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("start --enable vybench.web", log)
+        self.assertFalse(os.path.islink(os.path.join(self.live_bench, "apps")))
+        self.assertFalse(os.path.islink(os.path.join(self.live_bench, "env")))
+        self.assertEqual(self._bench_cfg().get("developer_mode"), 0)
 
     def test_mariadb_checker_catches_env_prefixed_violation(self):
         bad = os.path.join(self.tmp, "bad-wrapper")

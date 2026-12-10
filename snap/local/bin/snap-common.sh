@@ -31,7 +31,7 @@ as_daemon() {
   if [ "$(id -u)" = "0" ]; then
     (
       cd "${SNAP_COMMON:-/}" 2>/dev/null || cd /
-      setpriv --reuid="$DAEMON_USER" --regid="$DAEMON_USER" --clear-groups "$@"
+      exec setpriv --reuid="$DAEMON_USER" --regid="$DAEMON_USER" --clear-groups "$@"
     )
   else
     "$@"
@@ -77,7 +77,10 @@ else
 fi
 BENCH_PY="$BENCH_ROOT/env/bin/python3.14"
 daemon_test -x "$BENCH_PY" || BENCH_PY="$BENCH_ROOT/env/bin/python3"
-export BENCH_CLI="$BENCH_ROOT/env/bin/bench"
+daemon_test -x "$BENCH_PY" || BENCH_PY="$SNAP/opt/frappe-bench/env/bin/python3.14"
+BENCH_CLI="$BENCH_ROOT/env/bin/bench"
+daemon_test -f "$BENCH_CLI" || BENCH_CLI="$SNAP/opt/frappe-bench/env/bin/bench"
+export BENCH_CLI
 
 # $SNAP/bin first (busybox tar, node/yarn, isolated mariadb/mariadb-dump client
 # wrappers), then the active bench's venv ($BENCH_ROOT/env/bin: python3=3.14,
@@ -239,6 +242,7 @@ if prev != fp and not (prev is None and fp == default_fp):
             if prev_mariadb not in (None, "bundled"):
                 if bundled_pw:
                     cfg["root_password"] = bundled_pw
+                    cfg.setdefault("root_login", "root")
                 else:
                     # Drop any external server password so the newly booted
                     # bundled server's password is picked up below.
@@ -253,11 +257,15 @@ if prev != fp and not (prev is None and fp == default_fp):
             # asking for (or being given) the right one.
             if bundled_pw and cfg.get("root_password") == bundled_pw:
                 del cfg["root_password"]
+                if cfg.get("root_login") == "root":
+                    del cfg["root_login"]
         elif mariadb == "none":
             if cfg.get("db_socket") == sock:
                 del cfg["db_socket"]
             if bundled_pw and cfg.get("root_password") == bundled_pw:
                 del cfg["root_password"]
+                if cfg.get("root_login") == "root":
+                    del cfg["root_login"]
     if redis == "bundled":
         for key in ("redis_cache", "redis_queue", "redis_socketio"):
             cfg[key] = bundled_redis
@@ -277,11 +285,15 @@ if is_mariadb:
     if mariadb == "bundled":
         if bundled_pw and not cfg.get("root_password"):
             cfg["root_password"] = bundled_pw
+        if bundled_pw and not cfg.get("root_login"):
+            cfg["root_login"] = "root"
     else:
         if cfg.get("db_socket") == sock:
             del cfg["db_socket"]
         if bundled_pw and cfg.get("root_password") == bundled_pw:
             del cfg["root_password"]
+            if cfg.get("root_login") == "root":
+                del cfg["root_login"]
 
 if cfg != orig:
     st = os.stat(path)
@@ -473,6 +485,28 @@ bootstrap_common() {
   # shellcheck disable=SC2086
   as_daemon find $shared -type d -exec chmod g+s {} + 2>/dev/null || true
 
+  # Seed FPM's default repository configuration so `vybench.bench doctor` and
+  # the TUI Marketplace work on a fresh install before `vybench.fpm` is invoked.
+  if [ -n "${SNAP_COMMON:-}" ] && ! daemon_test -f "$SNAP_COMMON/.fpm/config.json"; then
+    mkdir -p "$SNAP_COMMON/.fpm" 2>/dev/null || as_daemon mkdir -p "$SNAP_COMMON/.fpm" 2>/dev/null || true
+    if [ "$(id -u)" = "0" ]; then
+      chown -h "$DAEMON_USER:$DAEMON_USER" "$SNAP_COMMON/.fpm" 2>/dev/null || true
+    fi
+    as_daemon chmod 0775 "$SNAP_COMMON/.fpm" 2>/dev/null || true
+    # shellcheck disable=SC2016
+    as_daemon bash -c 'cat > "$1" && chmod 0664 "$1"' bash "$SNAP_COMMON/.fpm/config.json" <<'FPMEOF' 2>/dev/null || true
+{
+  "repositories": {
+    "vyogo": {
+      "name": "vyogo",
+      "url": "https://fpm.vyogo.tech",
+      "priority": 0
+    }
+  }
+}
+FPMEOF
+  fi
+
   # Point this bench at the configured MariaDB/Redis (bundled or external).
   sync_datastore_config "$LIVE_BENCH"
 }
@@ -569,7 +603,10 @@ PYEOF
   sp_list="$(as_daemon bash -c 'for d in "$1"/env/lib/python*/site-packages; do [ -d "$d" ] && printf "%s\n" "$d"; done' bash "$B" 2>/dev/null || true)"
   while IFS= read -r sp; do
     [ -n "$sp" ] || continue
-    as_daemon find "$sp" -type f \( -name "*.pth" -o -name "*.egg-link" -o -name "__editable__*.py" -o -name "direct_url.json" \) \
+    # Metadata files only ever live at top-level (*.pth, *.egg-link,
+    # __editable__*.py) or inside *.dist-info/ (direct_url.json). Bounding to
+    # -maxdepth 2 avoids walking ~38k library files on every configure hook.
+    as_daemon find "$sp" -maxdepth 2 -type f \( -name "*.pth" -o -name "*.egg-link" -o -name "__editable__*.py" -o -name "direct_url.json" \) \
       -exec sed -i \
         -e "s|/tmp/vybench/parts/frappe-bench/install/opt/frappe-bench|$B|g" \
         -e "s|/root/parts/frappe-bench/install/opt/frappe-bench|$B|g" \
@@ -593,7 +630,7 @@ PYEOF
     # file and renamed so a half-written .pth can never be left behind.
     pth_import='import importlib.util as _u; _u.find_spec("_vybench_snap_shim") and __import__("_vybench_snap_shim")'
     # shellcheck disable=SC2016
-    if ! as_daemon bash -c 'printf "%s\n%s\n" "$1" "$2" > "$3.tmp" && mv -f "$3.tmp" "$3"' \
+    if ! as_daemon bash -c 'printf "%s\n%s\n" "$1" "$2" > "$3.tmp" && chmod 0660 "$3.tmp" && mv -f "$3.tmp" "$3"' \
          bash "$SNAP_STABLE/lib/python" "$pth_import" "$sp/_vybench_snap.pth"; then
       echo "WARNING: could not write $sp/_vybench_snap.pth; the psutil confinement shim" \
            "will only load when PYTHONPATH includes $SNAP_STABLE/lib/python" >&2
@@ -604,6 +641,7 @@ PYEOF
   # developer mode without stomping on any developer-edited Procfile.
   if ! daemon_test -f "$B/Procfile" && [ -f "$SRC/Procfile" ]; then
     as_daemon cp "$SRC/Procfile" "$B/Procfile" 2>/dev/null || true
+    as_daemon chmod 0660 "$B/Procfile" 2>/dev/null || true
   fi
 
   # Older snap revisions patched apps/frappe/frappe/commands/__init__.py in
@@ -642,44 +680,89 @@ PYEOF
 #
 # Production deliberately does NOT do this: symlinks into the squashfs keep the
 # install immutable and let `snap refresh` / `snap revert` be the upgrade path.
+# True when $2 is missing, still a symlink into squashfs, or left half-copied by
+# an interrupted non-atomic `cp -a` from an older snap revision (GNU cp holds
+# the top-level destination directory at 0700/2700 until the whole tree finishes).
+_vb_tree_needs_materialise() {
+  local src="$1" dst="$2" mode=""
+  ! daemon_test -d "$dst" && return 0
+  daemon_test -L "$dst" && return 0
+  if [ -f "$src/pyvenv.cfg" ] && ! daemon_test -f "$dst/pyvenv.cfg"; then
+    return 0
+  fi
+  mode="$(as_daemon stat -c '%a' "$dst" 2>/dev/null || true)"
+  case "$mode" in
+    ?0?|??0?) return 0 ;;
+  esac
+  return 1
+}
+
+# Materialise $1 -> $2 atomically in a single pass as snap_daemon via
+# $SNAP/lib/vybench/materialise_tree.py:
+# - sets 0770/0660 (ug+rwX,o-rwx) at mkdir/open time under umask 007 so no
+#   post-copy chown/chmod/find walks run over ~226k files;
+# - for kind=apps, keeps every node_modules/, its dot-entries (.bin, .vite-temp,
+#   .island, .yarn-integrity) and @scope/ dirs real & writable while symlinking
+#   top-level package directories to the revision-stable squashfs path (avoiding
+#   ~173k small-file copies / ~2 GB that push SATA/LUKS/btrfs past snapd's 5m0s
+#   configure hook timeout);
+# - stages into `.<name>.vybench-tmp.<pid>` and swaps via rename(2), cleaning up
+#   immediately on SIGTERM/SIGINT/SIGHUP so child processes never outlive hooks.
+_vb_atomic_materialise_tree() {
+  local src="$1" dst="$2" kind="${3:-real}" stable_src="${4:-$1}"
+  local py="$SNAP/opt/frappe-bench/env/bin/python3.14"
+  local helper="$SNAP/lib/vybench/materialise_tree.py"
+  [ -x "$py" ] || py="$(command -v python3 2>/dev/null || true)"
+  if [ -n "$py" ] && [ -x "$py" ] && [ -f "$helper" ]; then
+    as_daemon "$py" -I "$helper" "$kind" "$src" "$stable_src" "$dst"
+    return
+  fi
+
+  local stage
+  stage="$(dirname "$dst")/.$(basename "$dst").vybench-tmp.$$"
+  as_daemon rm -rf "$stage"
+  as_daemon cp -RP "$src" "$stage"
+  as_daemon chmod -R ug+rwX,o-rwx "$stage"
+  as_daemon rm -rf "$dst"
+  as_daemon mv "$stage" "$dst"
+}
+
 materialise_bench() {
   local B="${1:-$LIVE_BENCH}"
   local SRC="$SNAP/opt/frappe-bench"
-  local tree
+  local STABLE_SRC="$SRC"
+  local tree kind
+
+  if [ -n "${SNAP:-}" ] && [ -e "$SNAP_STABLE/opt/frappe-bench" ] && [ "$SNAP" -ef "$SNAP_STABLE" ]; then
+    STABLE_SRC="$SNAP_STABLE/opt/frappe-bench"
+  fi
 
   if [ ! -d "$B" ]; then
     mkdir -p "$B" 2>/dev/null || true
-    if [ "$(id -u)" = "0" ]; then
-      chown -h "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
-    fi
   fi
+  if [ "$(id -u)" = "0" ]; then
+    chown -h "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
+  fi
+  as_daemon chmod u+rwx,g+rwx,o-rwx "$B" 2>/dev/null || true
+  as_daemon chmod g+s "$B" 2>/dev/null || true
   as_daemon mkdir -p "$B/sites" 2>/dev/null || true
+  as_daemon chmod u+rwx,g+rwx,o-rwx "$B/sites" 2>/dev/null || true
+  as_daemon chmod g+s "$B/sites" 2>/dev/null || true
 
   for tree in apps env; do
-    if ! daemon_test -d "$B/$tree" || daemon_test -L "$B/$tree"; then
+    if [ -e "$SRC/$tree" ] && _vb_tree_needs_materialise "$SRC/$tree" "$B/$tree"; then
       echo "materialising $tree/ (this takes a moment)..."
-      as_daemon rm -rf "$B/$tree"
-      as_daemon cp -a "$SRC/$tree" "$B/$tree"
+      _vb_atomic_materialise_tree "$SRC/$tree" "$B/$tree" "$tree" "$STABLE_SRC/$tree"
     fi
   done
 
   # sites/assets holds RELATIVE symlinks (../../apps/<app>/<app>/public), so once
   # copied they resolve against the materialised apps/ automatically.
-  if [ -e "$SRC/sites/assets" ] && { ! daemon_test -d "$B/sites/assets" || daemon_test -L "$B/sites/assets"; }; then
-    as_daemon rm -f "$B/sites/assets"
-    as_daemon cp -a "$SRC/sites/assets" "$B/sites/assets"
+  if [ -e "$SRC/sites/assets" ] && _vb_tree_needs_materialise "$SRC/sites/assets" "$B/sites/assets"; then
+    _vb_atomic_materialise_tree "$SRC/sites/assets" "$B/sites/assets" real "$STABLE_SRC/sites/assets"
   fi
 
   repair_materialised_env "$B"
-
-  if [ "$(id -u)" = "0" ]; then
-    chown -hR "$DAEMON_USER:$DAEMON_USER" "$B" 2>/dev/null || true
-  fi
-  # Group-shared, not world-readable -- same rule as bootstrap_common. Once $B
-  # is 0770 snap_daemon-owned from a prior run, root can no longer traverse
-  # into it, so chmod/find must run via as_daemon.
-  as_daemon chmod -R ug+rwX,o-rwx "$B" 2>/dev/null || true
-  as_daemon find "$B" -type d -exec chmod g+s {} + 2>/dev/null || true
 }
 
 # Guard for app-tier daemon wrappers (web, worker, scheduler, socketio, nginx).

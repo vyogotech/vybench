@@ -126,6 +126,7 @@ if ! sudo snap run --shell "$SNAP_NAME.bench" -c '
     done
     uv --version >/dev/null
     python3 -c "import sys; assert sys.version_info[:2] == (3, 14), sys.version"
+    python3 -c "import multiprocessing as mp; p = mp.Pool(2); assert p.map(abs, [-1, -2]) == [1, 2]; p.close(); p.join()"
   '\''
 '; then
   echo "::error::developer toolchain check failed inside snap"
@@ -180,23 +181,46 @@ if [ "$IS_POSTGRES" = true ]; then
 fi
 sudo "$SNAP_NAME.bench" new-site test.localhost --admin-password admin $DB_ARGS
 
-echo "=== Testing get-app (hrms) ==="
-BRANCH="version-16"
-if [ "$IS_POSTGRES" = true ]; then
-  BRANCH="develop"
-fi
-sudo "$SNAP_NAME.bench" get-app hrms --branch "$BRANCH"
+EXPECTED_APPS=()
 
-echo "=== Testing install-app (hrms on test.localhost) ==="
-sudo "$SNAP_NAME.bench" --site test.localhost install-app hrms
+if [ "${VYBENCH_E2E_SKIP_GIT_APP:-0}" != "1" ]; then
+  echo "=== Testing get-app (hrms) ==="
+  BRANCH="version-16"
+  if [ "$IS_POSTGRES" = true ]; then
+    BRANCH="develop"
+  fi
+  sudo "$SNAP_NAME.bench" get-app hrms --branch "$BRANCH"
+
+  echo "=== Testing install-app (hrms on test.localhost) ==="
+  sudo "$SNAP_NAME.bench" --site test.localhost install-app hrms
+  EXPECTED_APPS+=(hrms)
+fi
+
+FPM_ARCH_FLAGS=()
+if [ "$(uname -m)" != "x86_64" ]; then
+  FPM_ARCH_FLAGS+=(--ignore-platform-mismatch)
+fi
+
+echo "=== Testing fpm install + bench install-app (frappe/whatsapp==1.5.0) ==="
+sudo "$SNAP_NAME.fpm" --version
+sudo "$SNAP_NAME.fpm" repo list
+sudo "$SNAP_NAME.fpm" install "frappe/whatsapp==1.5.0" ${FPM_ARCH_FLAGS[@]+"${FPM_ARCH_FLAGS[@]}"}
+sudo "$SNAP_NAME.bench" --site test.localhost install-app whatsapp
+EXPECTED_APPS+=(whatsapp)
+
+echo "=== Testing fpm install --site (vyogotech/frappe_ai==1.6.1 on test.localhost) ==="
+sudo "$SNAP_NAME.fpm" install "vyogotech/frappe_ai==1.6.1" --site test.localhost ${FPM_ARCH_FLAGS[@]+"${FPM_ARCH_FLAGS[@]}"}
+EXPECTED_APPS+=(frappe_ai)
 
 echo "=== Verifying installed apps on test.localhost ==="
 INSTALLED_APPS=$(sudo "$SNAP_NAME.bench" --site test.localhost list-apps)
 echo "$INSTALLED_APPS"
-if ! echo "$INSTALLED_APPS" | grep -q "hrms"; then
-  echo "::error::hrms was not found in installed apps!"
-  exit 1
-fi
+for expected_app in "${EXPECTED_APPS[@]}"; do
+  if ! echo "$INSTALLED_APPS" | grep -q "$expected_app"; then
+    echo "::error::$expected_app was not found in installed apps!"
+    exit 1
+  fi
+done
 
 echo "=== Exercising developer bench workflows ==="
 sudo "$SNAP_NAME.bench" --site test.localhost migrate
@@ -212,10 +236,12 @@ echo "=== Switching back to production mode ==="
 sudo snap set "$SNAP_NAME" mode=production
 
 echo "=== Verifying production mode preserves bench config and apps ==="
-if ! sudo grep -qx "hrms" "$BENCH_DIR/sites/apps.txt"; then
-  echo "::error::sites/apps.txt lost hrms after switching back to production mode"
-  exit 1
-fi
+for expected_app in "${EXPECTED_APPS[@]}"; do
+  if ! sudo grep -qx "$expected_app" "$BENCH_DIR/sites/apps.txt"; then
+    echo "::error::sites/apps.txt lost $expected_app after switching back to production mode"
+    exit 1
+  fi
+done
 if ! sudo python3 - "$BENCH_DIR/sites/common_site_config.json" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1]))
@@ -260,6 +286,10 @@ if sudo snap set "$SNAP_NAME" mariadb.purge=true 2>/dev/null; then
   exit 1
 fi
 sudo snap set "$SNAP_NAME" mariadb.provider=bundled
+for _ in $(seq 1 60); do
+  [ -S "$DB_SOCK" ] && break
+  sleep 2
+done
 HTTP_BACK=false
 for _ in $(seq 1 15); do
   if curl -sSf -H "Host: test.localhost" http://127.0.0.1:8000/ >/dev/null; then

@@ -381,7 +381,10 @@ func TestCoreHealthAndOps(t *testing.T) {
 		t.Error("expected error for non-existent sql path")
 	}
 
-	// valid sql file with full flags
+	// valid sql file with full flags (ensure bench/env/bin/bench exists on clean hosts)
+	fakeBenchBin := filepath.Join(bench, "env", "bin")
+	_ = os.MkdirAll(fakeBenchBin, 0755)
+	_ = os.WriteFile(filepath.Join(fakeBenchBin, "bench"), []byte("#!/bin/sh\nexit 0\n"), 0755)
 	sqlFile := filepath.Join(bench, "backup.sql.gz")
 	_ = os.WriteFile(sqlFile, []byte("fake"), 0644)
 	pubFile := filepath.Join(bench, "files.tar")

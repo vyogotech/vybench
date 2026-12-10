@@ -69,6 +69,15 @@ environment:
   FONTCONFIG_FILE: $SNAP/etc/fonts/fonts.conf
   FONTCONFIG_PATH: $SNAP/etc/fonts
 
+# Private /dev/shm mount (auto-connected by snapd's base declaration without
+# store review). glibc's sem_open(3) creates /dev/shm/sem.XXXXXX temporary files
+# before linking, which default AppArmor confinement denies with EACCES --
+# crashing Python's multiprocessing.Pool / SemLock (used by `bench build`'s
+# translation compiler and background workers) on Ubuntu/AppArmor hosts.
+plugs:
+  shared-memory:
+    private: true
+
 apps:
   # `home` (auto-connects on distros with classic snap support) is what lets
   # `bench restore ~/backup.sql.gz` and `bench backup --with-files` reach the
@@ -76,13 +85,13 @@ apps:
   # and is NOT auto-connected -- `snap connect vybench:removable-media` if wanted.
   bench:
     command: bin/bench-wrapper
-    plugs: [network, network-bind, home, removable-media]
+    plugs: [network, network-bind, home, removable-media, shared-memory]
 
   # The interactive TUI, also what `bench` opens when run bare in a terminal.
   # It runs bench and fpm on the user's behalf, so it needs bench's plugs.
   tui:
     command: bin/vybench-tui
-    plugs: [network, network-bind, home, removable-media]
+    plugs: [network, network-bind, home, removable-media, shared-memory]
 
   # fpm installs prebuilt Frappe app packages into the live bench: resolved,
   # checksum-verified, with their Python dependencies vendored as wheels, so an app
@@ -90,21 +99,21 @@ apps:
   # $SNAP_COMMON, never to the read-only payload.
   fpm:
     command: bin/fpm-wrapper
-    plugs: [network, network-bind, home, removable-media]
+    plugs: [network, network-bind, home, removable-media, shared-memory]
 
   mariadb:
     command: bin/mariadb-wrapper
     daemon: simple
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   redis:
     command: bin/redis-wrapper
     daemon: simple
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Web server. Serves gunicorn in production mode and `bench serve` (auto-reload)
   # in developer mode; the wrapper branches on `snapctl get mode`.
@@ -116,7 +125,7 @@ apps:
     after: [mariadb, redis]
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # One worker per queue, mirroring the supervisor programs that
   # `bench setup production` generates. Running only the default queue silently
@@ -130,7 +139,7 @@ apps:
     after: [mariadb, redis]
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind, home]
+    plugs: [network, network-bind, home, shared-memory]
 
   worker-short:
     command: bin/worker-wrapper short
@@ -138,7 +147,7 @@ apps:
     after: [mariadb, redis]
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind, home]
+    plugs: [network, network-bind, home, shared-memory]
 
   worker-long:
     command: bin/worker-wrapper long
@@ -146,7 +155,7 @@ apps:
     after: [mariadb, redis]
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind, home]
+    plugs: [network, network-bind, home, shared-memory]
 
   # Without this, nothing scheduled ever runs: no email queue flush, no auto-repeat.
   scheduler:
@@ -155,7 +164,7 @@ apps:
     after: [mariadb, redis]
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Node realtime server. Frappe's live updates/notifications need this.
   socketio:
@@ -164,7 +173,7 @@ apps:
     after: [mariadb, redis]
     restart-condition: always
     restart-delay: 5s
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Developer-mode asset rebuilder. Off unless `snap set vybench mode=developer`.
   watch:
@@ -173,7 +182,7 @@ apps:
     restart-condition: always
     restart-delay: 5s
     install-mode: disable
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Opt-in reverse proxy. Disabled by default because binding :80 collides with
   # any web server already on the host, and gunicorn already serves statics.
@@ -185,7 +194,7 @@ apps:
     restart-condition: always
     restart-delay: 5s
     install-mode: disable
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Client tools: they connect, they never listen, so no network-bind. `home` is
   # what makes redirection useful -- `vybench.mysqldump db > ~/dump.sql` writes

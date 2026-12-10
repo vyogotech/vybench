@@ -119,7 +119,7 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
     ERRORS=$((ERRORS + 1))
   fi
 
-  for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py; do
+  for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py lib/vybench/materialise_tree.py; do
     if [ -f "$SNAP_LOCAL/$f" ]; then
       echo " [PASS] snap/local/$f present"
     else
@@ -170,6 +170,12 @@ if [ -f "$TARGET" ] && [[ "$TARGET" == *.yaml ]]; then
     echo " [PASS] LZO compression enabled for fast packing & cold start"
   else
     echo " [WARN] compression: lzo not set (default xz slows pack by ~5-10 min)"
+  fi
+  if grep -q 'shared-memory:' "$TARGET" && grep -q 'private: true' "$TARGET"; then
+    echo " [PASS] private shared-memory plug configured for Python multiprocessing SemLock"
+  else
+    echo " [FAIL] Missing private shared-memory plug in snapcraft.yaml (breaks multiprocessing.Pool under AppArmor)"
+    ERRORS=$((ERRORS + 1))
   fi
   if grep -q -- '--bind 127.0.0.1' "$SNAP_LOCAL/bin/redis-wrapper" 2>/dev/null; then
     echo " [PASS] redis-wrapper binds strictly to 127.0.0.1"
@@ -260,7 +266,7 @@ if [ -d "$TARGET" ]; then
     ERRORS=$((ERRORS + 1))
   fi
   if [ -f "$TARGET/bin/mariadb-wrapper" ]; then
-    for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py; do
+    for f in lib/python/sitecustomize.py lib/python/_vybench_snap_shim.py lib/vybench/revert_frappe_low_prio_patch.py lib/vybench/materialise_tree.py; do
       if [ -f "$TARGET/$f" ]; then
         echo " [PASS] $f present in snap payload"
       else

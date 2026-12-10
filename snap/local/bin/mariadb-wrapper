@@ -123,6 +123,7 @@ else:
     cfg = {}
 for k, v in defaults.items():
     cfg.setdefault(k, v)
+cfg.setdefault("root_login", "root")
 cfg["root_password"] = pw
 cfg["db_socket"] = sock
 tmp = f"{path}.tmp.{os.getpid()}"

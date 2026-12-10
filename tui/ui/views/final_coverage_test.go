@@ -124,7 +124,7 @@ func TestMarketplaceInspectorFull(t *testing.T) {
 		ReleaseDate:   "2026-01-01T00:00:00Z",
 		SourceURL:     "https://github.com/frappe/crm",
 		FrappeCompat:  []string{"15"}, // incompatible with 16
-		WheelPlatform: "manylinux2014_x86_64",
+		WheelPlatform: "manylinux2014_s390x",
 		WheelPython:   "3.11",
 		RequiredApps:  []string{"frappe"},
 		Dependencies:  []string{"requests>=2.0"},

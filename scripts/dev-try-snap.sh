@@ -24,6 +24,7 @@ SNAP_FILE=""
 TRY_DIR="/tmp/vybench-snap-try"
 SKIP_TUI=0
 DRY_RUN=0
+REPACK_OUT=""
 
 usage() {
   cat <<'EOF'
@@ -32,6 +33,9 @@ Usage: scripts/dev-try-snap.sh [SNAP_FILE] [options]
   SNAP_FILE        Existing .snap to unpack (default: first dist/*.snap or ./*.snap;
                    optional if --dir is already unpacked)
   --dir DIR        Directory to unpack and mount (default: /tmp/vybench-snap-try)
+  --repack [OUT]   Repack the overlaid snap (LZO) into OUT (default: SNAP_FILE)
+                   instead of mounting with 'snap try' -- ideal before running
+                   scripts/test-snap-package.sh
   --skip-tui       Do not rebuild tui/ into bin/vybench-tui
   --dry-run        Print actions without modifying files or calling snap try
   -h, --help       Show this help
@@ -42,6 +46,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dir)      TRY_DIR="$2"; shift ;;
     --dir=*)    TRY_DIR="${1#*=}" ;;
+    --repack)
+      if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then
+        REPACK_OUT="$2"; shift
+      else
+        REPACK_OUT="__INPLACE__"
+      fi
+      ;;
+    --repack=*) REPACK_OUT="${1#*=}" ;;
     --skip-tui) SKIP_TUI=1 ;;
     --dry-run)  DRY_RUN=1 ;;
     -h|--help)  usage; exit 0 ;;
@@ -84,8 +96,8 @@ if [ "$DRY_RUN" = 0 ]; then
   cp -a "$ROOT"/snap/hooks/. "$TRY_DIR/meta/hooks/"
   find "$TRY_DIR/lib" -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
   find "$TRY_DIR/lib" -name '*.pyc' -delete 2>/dev/null || true
-  chmod 0755 "$TRY_DIR"/bin/* "$TRY_DIR"/meta/hooks/*
-  chmod -R a+rX "$TRY_DIR/lib"
+  find "$TRY_DIR/bin" "$TRY_DIR/meta/hooks" -maxdepth 1 -type f -exec chmod 0755 {} +
+  find "$TRY_DIR/lib" ! -type l -exec chmod a+rX {} +
   ln -sfn ../usr/bin/busybox "$TRY_DIR/bin/tar"
   ln -sfn mariadb "$TRY_DIR/bin/mysql"
   ln -sfn mariadb-dump "$TRY_DIR/bin/mysqldump"
@@ -102,6 +114,24 @@ if [ "$SKIP_TUI" = 0 ] && command -v go >/dev/null 2>&1; then
   else
     printf '+ go build -> %s/bin/vybench-tui\n' "$TRY_DIR"
   fi
+fi
+
+if [ -n "$REPACK_OUT" ]; then
+  if [ "$REPACK_OUT" = "__INPLACE__" ]; then
+    if [ -z "$SNAP_FILE" ]; then
+      SNAP_FILE="$(find "$ROOT/dist" "$ROOT" -maxdepth 1 -name 'vybench*.snap' 2>/dev/null | head -n 1 || true)"
+    fi
+    [ -n "$SNAP_FILE" ] || { echo "error: no target .snap path known for --repack" >&2; exit 1; }
+    REPACK_OUT="$SNAP_FILE"
+  fi
+  OUT_DIR="$(cd "$(dirname "$REPACK_OUT")" && pwd)"
+  OUT_BASE="$(basename "$REPACK_OUT")"
+  TMP_BASE=".${OUT_BASE}.repack.$$"
+  echo "==> Repacking $TRY_DIR -> $OUT_DIR/$OUT_BASE (compression: lzo)..."
+  run snap pack --compression=lzo --filename="$TMP_BASE" "$TRY_DIR" "$OUT_DIR"
+  run mv -f "$OUT_DIR/$TMP_BASE" "$OUT_DIR/$OUT_BASE"
+  echo "==> Repacked: $OUT_DIR/$OUT_BASE"
+  exit 0
 fi
 
 echo "==> Mounting live snap with 'sudo snap try $TRY_DIR'..."
