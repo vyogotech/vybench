@@ -17,6 +17,15 @@ cat <<'EOF'
 
   ─────────────────────────────────────────────
 
+  FIRST-TIME SETUP (alias + group access [+ developer mode], one command)
+
+    curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh -s -- --dev
+
+    Or by hand:
+    sudo snap alias vybench.bench bench
+    sudo usermod -aG snap_daemon $USER && newgrp snap_daemon
+
   QUICK START
 
     sudo snap alias vybench.bench bench     # alias for convenience

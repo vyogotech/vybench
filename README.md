@@ -174,7 +174,12 @@ brew uninstall vybench
 
 ### Linux (Snap)
 
-Install from the Snap Store:
+Install and set up in one step (snap + `bench` alias + `snap_daemon` group; add `--dev` for developer mode):
+```bash
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
+```
+
+Or install from the Snap Store on its own:
 ```bash
 sudo snap install vybench
 ```

@@ -44,6 +44,10 @@ require_bench_access "$@" || exit 1
 
 bootstrap_common
 
+# get-app / new-app / build / pip ... on a bench still linked to the read-only
+# snap: explain `snap set vybench mode=developer` instead of an EROFS traceback.
+require_writable_bench "$@" || exit 1
+
 # Run against LIVE_BENCH, always -- not only when the current directory does not
 # look like a bench. snap-common.sh already resolves LIVE_BENCH to the current
 # directory when that directory IS a bench, so this is a no-op in the ordinary

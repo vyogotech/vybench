@@ -14,6 +14,23 @@ Nothing is taken from the host, ensuring zero library conflicts and zero host OS
 
 ## 1. Install
 
+The quickest route installs the snap and does the one-time setup from §2 (the
+`bench`/`fpm`/`vybench-tui` aliases and `snap_daemon` group access) in one go:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
+
+# For app development, also switch to developer mode (§7):
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh -s -- --dev
+```
+
+It is idempotent (safe to re-run) and takes `--channel`, `--snap-file PATH` (a local
+build), `--user NAME`, `--no-alias`, `--no-group` and `--dry-run`; see `--help`.
+These steps live in a host-side script rather than a snap hook because a strictly
+confined hook cannot create aliases or edit `/etc/group`.
+
+Or install the snap on its own:
+
 ```bash
 sudo snap install vybench
 ```
@@ -24,6 +41,7 @@ Local build:
 
 ```bash
 sudo snap install --dangerous vybench_16.0.0_amd64.snap
+# or, with the setup steps: ./scripts/install-snap.sh --snap-file vybench_16.0.0_amd64.snap
 ```
 
 Vybench is strictly confined, so it needs no `--classic` flag. The `home`
@@ -66,6 +84,10 @@ newgrp snap_daemon          # or log out and back in
 
 This mirrors Docker's `usermod -aG docker $USER`. Membership grants read/write access
 to benches and database sockets.
+
+Group membership only applies to login sessions started after it was granted. If
+`bench` says you are in `snap_daemon` but this session does not have the access yet,
+run `newgrp snap_daemon` or log out and back in.
 
 ---
 

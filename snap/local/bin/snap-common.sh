@@ -518,19 +518,108 @@ require_bench_access() {
   [ -d "$probe" ] || return 0            # nothing bootstrapped yet; nothing to check
   [ -w "$probe" ] && return 0            # already writable -- say nothing
 
+  local me
+  me="$(id -un 2>/dev/null || echo "$USER")"
+
+  # `id -nG <user>` reads the group database; plain `id -nG` reports this
+  # process's credentials, which are fixed when the login session starts. A
+  # user in the former but not the latter ran usermod and has not re-logged in
+  # -- by far the most common "I did the setup and it still fails" report.
+  case " $(id -nG "$me" 2>/dev/null) " in
+    *" $DAEMON_USER "*)
+      case " $(id -nG 2>/dev/null) " in
+        *" $DAEMON_USER "*) ;;
+        *)
+          cat >&2 <<EOF
+$SNAP_NAME: $me is in the '$DAEMON_USER' group, but this login session started
+before that was set up, so it does not have the access yet.
+
+  newgrp $DAEMON_USER          # fixes this terminal, or log out and back in
+EOF
+          return 1
+          ;;
+      esac
+      ;;
+  esac
+
   cat >&2 <<EOF
 $SNAP_NAME: the bench at $LIVE_BENCH is owned by '$DAEMON_USER' and is not
-writable by $(id -un).
+writable by $me.
 
 The bench tree is shared through the '$DAEMON_USER' group (in both production
-and developer modes). Either:
+and developer modes). One-time fix, like docker's post-install step:
+
+  sudo usermod -aG $DAEMON_USER $me && newgrp $DAEMON_USER
+
+or run just this command as the service account (no setup needed):
 
   sudo $SNAP_NAME.bench $*
-      run the command as the service account (no setup needed), or
 
-  sudo usermod -aG $DAEMON_USER $(id -un)   # then re-login, or: newgrp $DAEMON_USER
-      grant yourself permanent access, like docker's post-install step.
+The installer does the group, the 'bench' alias and (with --dev) developer
+mode in one go:
+  curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
 EOF
+  return 1
+}
+
+# bench subcommands that write into apps/ or env/. Against a bench that still
+# links the read-only squashfs (production, or a `bench new` bench on the
+# packaged release) they fail partway through with an EROFS traceback that
+# names neither the cause nor the fix -- sometimes after already changing
+# sites/apps.txt. Stop them up front instead.
+#
+# The check is on the layout, not on `snap get mode`: a bench materialised in
+# developer mode keeps its writable apps/ and env/ after switching back to
+# production, and a bench built by `bench init` never linked the squashfs.
+# VYBENCH_SKIP_WRITABLE_CHECK=1 bypasses it.
+require_writable_bench() {
+  [ -n "${VYBENCH_SKIP_WRITABLE_CHECK:-}" ] && return 0
+
+  # The subcommand is the first non-option argument; --site takes a value.
+  local cmd="" sub="" a skip=0
+  for a in "$@"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case "$a" in
+      --site) skip=1 ;;
+      -*) ;;
+      *)
+        if [ -z "$cmd" ]; then cmd="$a"; else sub="$a"; break; fi
+        ;;
+    esac
+  done
+
+  case "$cmd" in
+    get-app|new-app|remove-app|update|build|watch|pip|switch-to-branch) ;;
+    setup) [ "$sub" = "requirements" ] || return 0 ;;
+    *) return 0 ;;
+  esac
+
+  # Writable when env/ is a real directory in the bench (BENCH_ROOT resolved
+  # to it above) and apps/ is not a symlink into the snap.
+  if [ "$BENCH_ROOT" = "$LIVE_BENCH" ] && ! daemon_test -L "$LIVE_BENCH/apps"; then
+    return 0
+  fi
+
+  local shown="$cmd"
+  [ "$cmd" = "setup" ] && shown="setup requirements"
+  cat >&2 <<EOF
+$SNAP_NAME: 'bench $shown' needs a writable apps/ and env/, but the bench at
+$LIVE_BENCH still uses the read-only copy inside the snap.
+
+To develop apps (get-app, new-app, build, watch, pip), switch to developer
+mode once. It copies apps/ and env/ into the bench (~1 GB, a minute or two)
+and keeps your sites:
+
+  sudo snap set $SNAP_NAME mode=developer
+EOF
+  if [ "$cmd" = "update" ]; then
+    cat >&2 <<EOF
+
+To upgrade the packaged Frappe/ERPNext instead, refresh the snap:
+
+  sudo snap refresh $SNAP_NAME
+EOF
+  fi
   return 1
 }
 

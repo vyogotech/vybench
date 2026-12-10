@@ -994,6 +994,244 @@ class SnapCommonBehaviorTests(unittest.TestCase):
         self.assertEqual(_read(os.path.join(bin_dir, "bench")).splitlines()[0], f"#!{bin_dir}/python3")
         self.assertIn(PTH_IMPORT, _read(os.path.join(sp_312, "_vybench_snap.pth")))
 
+    def _id_stub(self, db_groups, session_groups):
+        stub_dir = os.path.join(self.tmp, "idstub")
+        os.makedirs(stub_dir, exist_ok=True)
+        with open(os.path.join(stub_dir, "id"), "w") as fh:
+            fh.write(textwrap.dedent(f'''\
+                #!/bin/sh
+                case "$*" in
+                  -u) echo 1000 ;;
+                  -un) echo alice ;;
+                  "-nG alice") echo "{db_groups}" ;;
+                  -nG) echo "{session_groups}" ;;
+                  *) /usr/bin/id "$@" ;;
+                esac
+            '''))
+        os.chmod(os.path.join(stub_dir, "id"), 0o755)
+        return stub_dir
+
+    def _readonly_sites(self):
+        sites = os.path.join(self.live_bench, "sites")
+        os.makedirs(sites, exist_ok=True)
+        os.chmod(sites, 0o555)
+
+        def _restore():
+            if os.path.isdir(sites):
+                os.chmod(sites, 0o755)
+        self.addCleanup(_restore)
+
+    def test_require_bench_access_detects_stale_login_session(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can always write; access check is a no-op")
+        self._readonly_sites()
+        stub = self._id_stub("alice snap_daemon", "alice")
+        proc = self._run_bash('. "$SNAP/bin/snap-common.sh"\nrequire_bench_access new-site x',
+                              prepend_path=stub)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("this login session started", proc.stderr)
+        self.assertIn("newgrp snap_daemon", proc.stderr)
+        self.assertNotIn("usermod", proc.stderr)
+
+    def test_require_bench_access_not_member_points_at_fix_and_installer(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can always write; access check is a no-op")
+        self._readonly_sites()
+        stub = self._id_stub("alice", "alice")
+        proc = self._run_bash('. "$SNAP/bin/snap-common.sh"\nrequire_bench_access new-site x',
+                              prepend_path=stub)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("sudo usermod -aG snap_daemon alice && newgrp snap_daemon", proc.stderr)
+        self.assertIn("sudo vybench.bench new-site x", proc.stderr)
+        self.assertIn("scripts/install-snap.sh", proc.stderr)
+
+    def _guard(self, args, extra_env=None):
+        return self._run_bash(
+            '. "$SNAP/bin/snap-common.sh"\nrequire_writable_bench ' + " ".join(args),
+            extra_env=extra_env,
+        )
+
+    def test_require_writable_bench_blocks_dev_commands_on_linked_bench(self):
+        # Production layout: apps/ and env/ link the read-only squashfs.
+        os.makedirs(os.path.join(self.live_bench, "sites"))
+        os.symlink(os.path.join(self.src_bench, "apps"), os.path.join(self.live_bench, "apps"))
+        os.symlink(os.path.join(self.src_bench, "env"), os.path.join(self.live_bench, "env"))
+        for args in (["get-app", "hrms"], ["new-app", "x"], ["--site", "a.localhost", "build"],
+                     ["build", "--app", "frappe"], ["pip", "install", "x"], ["watch"],
+                     ["switch-to-branch", "develop"], ["remove-app", "hrms"],
+                     ["setup", "requirements"], ["--verbose", "get-app", "hrms"]):
+            with self.subTest(args=args):
+                proc = self._guard(args)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("sudo snap set vybench mode=developer", proc.stderr)
+                self.assertNotIn("snap refresh", proc.stderr)
+        proc = self._guard(["update"])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("sudo snap refresh vybench", proc.stderr)
+        # Everything that only touches sites/ keeps working in production.
+        for args in (["new-site", "a.localhost"], ["--site", "a.localhost", "migrate"],
+                     ["--site", "build", "migrate"], ["setup", "nginx"], ["backup"],
+                     ["--site", "a.localhost", "install-app", "hrms"], ["version"]):
+            with self.subTest(args=args):
+                self.assertEqual(self._guard(args).returncode, 0)
+        # Escape hatch.
+        proc = self._guard(["get-app", "hrms"], extra_env={"VYBENCH_SKIP_WRITABLE_CHECK": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_require_writable_bench_allows_materialised_bench(self):
+        os.makedirs(os.path.join(self.live_bench, "sites"))
+        shutil.copytree(os.path.join(self.src_bench, "apps"), os.path.join(self.live_bench, "apps"), symlinks=True)
+        shutil.copytree(os.path.join(self.src_bench, "env"), os.path.join(self.live_bench, "env"), symlinks=True)
+        for args in (["get-app", "hrms"], ["build"], ["update"], ["setup", "requirements"]):
+            with self.subTest(args=args):
+                proc = self._guard(args)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+INSTALLER = os.path.join(ROOT, "scripts", "install-snap.sh")
+
+
+class InstallerTests(unittest.TestCase):
+    """scripts/install-snap.sh against stubbed snap/sudo/usermod/id."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vybench-installer-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.stubs = os.path.join(self.tmp, "stubs")
+        self.state = os.path.join(self.tmp, "state")
+        self.log = os.path.join(self.tmp, "calls.log")
+        os.makedirs(self.stubs)
+        os.makedirs(self.state)
+        open(self.log, "w").close()
+        stubs = {
+            # State files: installed, aliases (snap aliases output body), mode.
+            "snap": f'''\
+                #!/bin/sh
+                S={self.state!r}
+                case "$1" in
+                  list) [ -f "$S/installed" ] ;;
+                  aliases) printf 'Command  Alias  Notes\\n'; cat "$S/aliases" 2>/dev/null; exit 0 ;;
+                  get) cat "$S/mode" 2>/dev/null || exit 1 ;;
+                  *) echo "snap $*" >> {self.log!r} ;;
+                esac
+            ''',
+            "sudo": f'''\
+                #!/bin/sh
+                printf 'sudo ' >> {self.log!r}
+                exec "$@"
+            ''',
+            "usermod": f'''\
+                #!/bin/sh
+                echo "usermod $*" >> {self.log!r}
+            ''',
+            "getent": '''\
+                #!/bin/sh
+                [ "$1 $2" = "group snap_daemon" ]
+            ''',
+            "id": f'''\
+                #!/bin/sh
+                S={self.state!r}
+                case "$*" in
+                  -u) echo 1000 ;;
+                  -un) echo alice ;;
+                  alice) echo "uid=1000(alice)" ;;
+                  "-nG alice") cat "$S/db_groups" 2>/dev/null || echo alice ;;
+                  -nG) cat "$S/session_groups" 2>/dev/null || echo alice ;;
+                  *) exit 1 ;;
+                esac
+            ''',
+        }
+        for name, body in stubs.items():
+            path = os.path.join(self.stubs, name)
+            with open(path, "w") as fh:
+                fh.write(textwrap.dedent(body))
+            os.chmod(path, 0o755)
+        self.shell = shutil.which("dash") or "sh"
+
+    def _set(self, name, value):
+        with open(os.path.join(self.state, name), "w") as fh:
+            fh.write(value)
+
+    def _run(self, *args, extra_path=None):
+        path = self.stubs + (":" + extra_path if extra_path else "") + ":/usr/bin:/bin"
+        proc = subprocess.run([self.shell, INSTALLER, *args],
+                              env={"PATH": path, "HOME": self.tmp},
+                              capture_output=True, text=True, timeout=30)
+        return proc, _read(self.log).splitlines()
+
+    def test_fresh_install_does_all_setup(self):
+        proc, calls = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [
+            "sudo snap install vybench --channel=stable",
+            "sudo snap alias vybench.bench bench",
+            "sudo snap alias vybench.fpm fpm",
+            "sudo snap alias vybench.tui vybench-tui",
+            "sudo usermod -aG snap_daemon alice",
+        ])
+        self.assertIn("newgrp snap_daemon", proc.stdout)
+        self.assertIn("sudo snap set vybench mode=developer", proc.stdout)  # hint only
+
+    def test_dev_flag_switches_mode_and_hints_bench_start(self):
+        proc, calls = self._run("--dev", "--channel", "edge")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("sudo snap install vybench --channel=edge", calls)
+        self.assertEqual(calls[-1], "sudo snap set vybench mode=developer")
+        self.assertIn("bench start", proc.stdout)
+
+    def test_rerun_is_idempotent(self):
+        self._set("installed", "")
+        self._set("aliases", "vybench.bench  bench  manual\nvybench.fpm  fpm  manual\n"
+                             "vybench.tui  vybench-tui  manual\n")
+        self._set("db_groups", "alice snap_daemon")
+        self._set("session_groups", "alice snap_daemon")
+        self._set("mode", "developer")
+        proc, calls = self._run("--dev")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [])
+        self.assertNotIn("IMPORTANT", proc.stdout)
+
+    def test_member_in_db_but_stale_session_still_told_to_relogin(self):
+        self._set("installed", "")
+        self._set("db_groups", "alice snap_daemon")
+        proc, calls = self._run("--no-alias")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("newgrp snap_daemon", proc.stdout)
+        self.assertIn("vybench.bench new-site", proc.stdout)
+
+    def test_dry_run_changes_nothing(self):
+        proc, calls = self._run("--dev", "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("+ sudo snap install vybench --channel=stable", proc.stdout)
+        self.assertIn("+ sudo usermod -aG snap_daemon alice", proc.stdout)
+        self.assertIn("+ sudo snap set vybench mode=developer", proc.stdout)
+
+    def test_snap_file_installs_dangerous_even_when_installed(self):
+        self._set("installed", "")
+        snap_file = os.path.join(self.tmp, "vybench_1_amd64.snap")
+        open(snap_file, "w").close()
+        proc, calls = self._run("--snap-file", snap_file, "--no-alias", "--no-group")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [f"sudo snap install --dangerous {snap_file}"])
+
+    def test_warns_when_pip_bench_shadows_alias(self):
+        shadow = os.path.join(self.tmp, "localbin")
+        os.makedirs(shadow)
+        with open(os.path.join(shadow, "bench"), "w") as fh:
+            fh.write("#!/bin/sh\n")
+        os.chmod(os.path.join(shadow, "bench"), 0o755)
+        proc, _ = self._run("--no-group", extra_path=shadow)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"'bench' on your PATH is {shadow}/bench", proc.stderr)
+
+    def test_rejects_unknown_option(self):
+        proc, calls = self._run("--bogus")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("unknown option", proc.stderr)
+        self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
