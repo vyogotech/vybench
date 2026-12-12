@@ -32,6 +32,59 @@ func DatabaseReachable(benchPath, engine string) bool {
 	return up
 }
 
+// DatastoreConfig holds the snap's MariaDB and Redis component providers read
+// from $SNAP_COMMON/datastores.env (written by snap/hooks/configure). Outside a
+// snap, or before the file exists, both default to "bundled".
+type DatastoreConfig struct {
+	MariaDB       string
+	Redis         string
+	DBHost        string
+	DBPort        int
+	RedisCacheURL string
+	RedisQueueURL string
+}
+
+// SnapDatastores reads $SNAP_COMMON/datastores.env key-by-key without executing
+// any shell code.
+func SnapDatastores() DatastoreConfig {
+	dc := DatastoreConfig{MariaDB: "bundled", Redis: "bundled"}
+	common := os.Getenv("SNAP_COMMON")
+	if common == "" {
+		return dc
+	}
+	data, err := os.ReadFile(filepath.Join(common, "datastores.env"))
+	if err != nil {
+		return dc
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "VYBENCH_MARIADB":
+			if v == "bundled" || v == "external" || v == "none" {
+				dc.MariaDB = v
+			}
+		case "VYBENCH_REDIS":
+			if v == "bundled" || v == "external" || v == "none" {
+				dc.Redis = v
+			}
+		case "VYBENCH_DB_HOST":
+			dc.DBHost = v
+		case "VYBENCH_DB_PORT":
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 65535 {
+				dc.DBPort = n
+			}
+		case "VYBENCH_REDIS_CACHE_URL":
+			dc.RedisCacheURL = v
+		case "VYBENCH_REDIS_QUEUE_URL":
+			dc.RedisQueueURL = v
+		}
+	}
+	return dc
+}
+
 // DatabaseStatus is DatabaseReachable plus, when the server is down, what is
 // in the way. A bench whose config names a db_socket is judged on that socket
 // alone, because frappe connects only there: another MariaDB answering on
@@ -60,9 +113,18 @@ func DatabaseStatus(benchPath, engine string) (bool, string) {
 		return dialOK("tcp", net.JoinHostPort(host, strconv.Itoa(port))), ""
 	}
 
+	platform := DetectPlatform()
+	var snapDS DatastoreConfig
+	if platform == PlatformSnap {
+		snapDS = SnapDatastores()
+		if snapDS.MariaDB == "none" {
+			return false, "MariaDB component is disabled (mariadb.provider=none)"
+		}
+	}
+
 	if port == 0 {
 		port = 3306
-		if DetectPlatform() == PlatformBrew {
+		if platform == PlatformBrew {
 			port = BrewDBPort()
 		}
 	}
@@ -78,11 +140,13 @@ func DatabaseStatus(benchPath, engine string) (bool, string) {
 	}
 	var sockets []string
 	sockets = append(sockets, os.Getenv("MYSQL_UNIX_PORT"))
-	switch DetectPlatform() {
+	switch platform {
 	case PlatformBrew:
 		sockets = append(sockets, brewRunSocket(), "/tmp/mysql.sock", filepath.Join(BrewPrefix(), "var", "mysql", "mysql.sock"))
 	case PlatformSnap:
-		sockets = append(sockets, filepath.Join(os.Getenv("SNAP_COMMON"), "run", "mysql.sock"))
+		if snapDS.MariaDB == "bundled" {
+			sockets = append(sockets, filepath.Join(os.Getenv("SNAP_COMMON"), "run", "mysql.sock"))
+		}
 	default:
 		sockets = append(sockets, "/run/mysqld/mysqld.sock", "/var/run/mysqld/mysqld.sock", "/var/lib/mysql/mysql.sock")
 	}
@@ -188,13 +252,21 @@ func (s *Supervisor) StartDatabaseSteps(benchPath, engine string) ([]Step, error
 			}
 			steps = []Step{{Cmd: exec.Command("brew", "services", "start", "postgresql@16")}}
 		case PlatformSnap:
-			steps = []Step{{Cmd: exec.Command("snapctl", "start", s.name+".postgres")}}
+			return nil, fmt.Errorf("PostgreSQL is external on Snap; start your host or remote PostgreSQL server directly")
 		case PlatformNative:
 			steps = []Step{{Cmd: exec.Command("systemctl", "start", "postgresql")}}
 		default:
 			return nil, ErrUnsupportedPlatform
 		}
 	} else {
+		if s.platform == PlatformSnap {
+			switch SnapDatastores().MariaDB {
+			case "none":
+				return nil, fmt.Errorf("MariaDB is disabled (mariadb.provider=none); enable it with: sudo snap set %s mariadb.provider=bundled", s.name)
+			case "external":
+				return []Step{WaitForDatabaseStep(benchPath, engine, 30*time.Second)}, nil
+			}
+		}
 		var err error
 		if steps, err = s.ControlSteps("start"); err != nil {
 			return nil, err

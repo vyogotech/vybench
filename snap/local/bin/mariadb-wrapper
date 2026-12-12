@@ -3,7 +3,28 @@ set -e
 
 . "$SNAP/bin/snap-common.sh"
 
+# The configure hook disables this service unless mariadb.provider=bundled;
+# this covers a manual `snap start`, which would otherwise initialise a datadir
+# (and take port 3306 from an external server on this host).
+if [ "$VYBENCH_MARIADB" != "bundled" ]; then
+  echo "$SNAP_NAME.mariadb: not starting: mariadb.provider is '$VYBENCH_MARIADB'." >&2
+  echo "Use the bundled server again with: sudo snap set $SNAP_NAME mariadb.provider=bundled" >&2
+  exit 1
+fi
+
 bootstrap_datastores
+
+# Ensure $SNAP_COMMON/bench/sites exists and is writable by snap_daemon before
+# dropping privileges: on fresh install mariadb can race ahead of web/configure
+# while $SNAP_COMMON is still 0755 root:root.
+if [ ! -d "$SNAP_COMMON/bench" ]; then
+  mkdir -p "$SNAP_COMMON/bench" 2>/dev/null || true
+  if [ "$(id -u)" = "0" ]; then
+    chown -h "$DAEMON_USER:$DAEMON_USER" "$SNAP_COMMON/bench" 2>/dev/null || true
+  fi
+  as_daemon chmod u+rwx,g+rwx,o-rwx "$SNAP_COMMON/bench" 2>/dev/null || true
+fi
+as_daemon mkdir -p "$SNAP_COMMON/bench/sites" 2>/dev/null || true
 
 # Everything below this line runs as snap_daemon, so both mariadb-install-db and
 # mariadbd create their files unprivileged. --user= is deliberately NOT passed:
@@ -18,7 +39,13 @@ mkdir -p "$DATA_DIR"
 
 if [ ! -d "$DATA_DIR/mysql" ]; then
   echo "Initializing MariaDB system database in $DATA_DIR..."
+  # --no-defaults must be the first argument on every MariaDB binary below.
+  # snap-confine bind-mounts the host's /etc into the snap mount namespace; on
+  # WSL2 and non-AppArmor distros, /etc/mysql/my.cnf and /etc/mysql/mariadb.conf.d/
+  # (such as Ubuntu's provider_*.cnf drop-ins) are readable inside the snap and
+  # crash mariadbd when it looks for unshipped host plugins under $SNAP/usr.
   "$SNAP/usr/bin/mariadb-install-db" \
+    --no-defaults \
     --basedir="$SNAP/usr" \
     --datadir="$DATA_DIR" \
     --auth-root-authentication-method=normal \
@@ -33,6 +60,7 @@ if [ ! -d "$DATA_DIR/mysql" ]; then
   INIT_SOCK="$DATA_DIR/init.sock"
 
   "$SNAP/usr/sbin/mariadbd" \
+    --no-defaults \
     --basedir="$SNAP/usr" \
     --datadir="$DATA_DIR" \
     --socket="$INIT_SOCK" \
@@ -42,37 +70,74 @@ if [ ! -d "$DATA_DIR/mysql" ]; then
 
   for _ in $(seq 1 60); do
     [ -S "$INIT_SOCK" ] && break
+    kill -0 "$INIT_PID" 2>/dev/null || break
     sleep 1
   done
+  if [ ! -S "$INIT_SOCK" ]; then
+    echo "ERROR: bootstrap mariadbd did not open $INIT_SOCK" >&2
+    wait "$INIT_PID" 2>/dev/null || true
+    rm -f "$DATA_DIR/init.pid"
+    exit 1
+  fi
 
-  "$SNAP/usr/bin/mariadb" -u root -S "$INIT_SOCK" -e "
-    ALTER USER 'root'@'localhost' IDENTIFIED BY '$ROOT_PW';
-    ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '$ROOT_PW';
-    FLUSH PRIVILEGES;"
+  # Feed SQL on stdin and pass shutdown credentials via MYSQL_PWD so the
+  # generated root password never appears in /proc/<pid>/cmdline or `ps`.
+  "$SNAP/usr/bin/mariadb" --no-defaults -u root -S "$INIT_SOCK" <<EOF
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$ROOT_PW';
+ALTER USER 'root'@'127.0.0.1' IDENTIFIED BY '$ROOT_PW';
+FLUSH PRIVILEGES;
+EOF
 
-  "$SNAP/usr/bin/mariadb-admin" -u root -p"$ROOT_PW" -S "$INIT_SOCK" shutdown
+  MYSQL_PWD="$ROOT_PW" "$SNAP/usr/bin/mariadb-admin" --no-defaults -u root -S "$INIT_SOCK" shutdown
   wait "$INIT_PID" 2>/dev/null || true
   rm -f "$INIT_SOCK" "$DATA_DIR/init.pid"
 
-  # Record it for the operator, and hand it to bench so `new-site` is
-  # non-interactive. NOTE: common_site_config.json is world-readable, so this
-  # password is not a secret from local users -- it is a large improvement on
-  # the empty password it replaces, not a hardening boundary.
-  echo "$ROOT_PW" > "$DATA_DIR/root_password"
+  # Record it for the operator (0660 inside 0770 $DATA_DIR), and hand it to
+  # bench via common_site_config.json (0660 snap_daemon:snap_daemon) so
+  # `new-site` is non-interactive.
+  (umask 007 && printf '%s\n' "$ROOT_PW" > "$DATA_DIR/root_password")
+  chmod 0660 "$DATA_DIR/root_password" 2>/dev/null || true
+  # Re-check provider before modifying bench config: on a fresh install with
+  # --no-mariadb / --db-host, configure may have switched providers while
+  # mariadb-install-db was still running.
+  load_datastores
+  if [ "$VYBENCH_MARIADB" != "bundled" ]; then
+    exit 0
+  fi
   "$SNAP/opt/frappe-bench/env/bin/python3.14" - \
-    "$SNAP_COMMON/bench/sites/common_site_config.json" "$ROOT_PW" "$SOCKET" <<'PYEOF'
+    "$SNAP_COMMON/bench/sites/common_site_config.json" "$ROOT_PW" "$SOCKET" \
+    "$SNAP/config/common_site_config.json" <<'PYEOF'
 import json, os, sys
-path, pw, sock = sys.argv[1], sys.argv[2], sys.argv[3]
+path, pw, sock, defaults_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 os.makedirs(os.path.dirname(path), exist_ok=True)
+defaults = {}
+if os.path.exists(defaults_path):
+    with open(defaults_path) as fh:
+        defaults = json.load(fh)
 if os.path.exists(path):
+    mode = os.stat(path).st_mode & 0o7777
     with open(path) as fh:
         cfg = json.load(fh)
 else:
+    mode = 0o660
     cfg = {}
+for k, v in defaults.items():
+    cfg.setdefault(k, v)
+cfg.setdefault("root_login", "root")
 cfg["root_password"] = pw
 cfg["db_socket"] = sock
-with open(path, "w") as fh:
-    json.dump(cfg, fh, indent=1)
+tmp = f"{path}.tmp.{os.getpid()}"
+try:
+    with open(tmp, "w") as fh:
+        json.dump(cfg, fh, indent=1)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 PYEOF
   echo "MariaDB root password provisioned; stored in $DATA_DIR/root_password"
 fi
@@ -82,6 +147,7 @@ fi
 chmod u+rwx,g+rwx,o-rwx "$DATA_DIR" 2>/dev/null || true
 
 exec "$SNAP/usr/sbin/mariadbd" \
+  --no-defaults \
   --basedir="$SNAP/usr" \
   --datadir="$DATA_DIR" \
   --socket="$SOCKET" \

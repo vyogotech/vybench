@@ -3,9 +3,19 @@ set -e
 
 . "$SNAP/bin/snap-common.sh"
 
+# Disabled by the configure hook unless redis.provider=bundled; this covers a
+# manual `snap start` (which would also take port 6379 from a host Redis).
+if [ "$VYBENCH_REDIS" != "bundled" ]; then
+  echo "$SNAP_NAME.redis: not starting: redis.provider is '$VYBENCH_REDIS'." >&2
+  echo "Use the bundled server again with: sudo snap set $SNAP_NAME redis.provider=bundled" >&2
+  exit 1
+fi
+
 bootstrap_datastores
 
 run_as_daemon "$SNAP/usr/bin/redis-server" \
+  --bind 127.0.0.1 \
+  --protected-mode yes \
   --port 6379 \
   --dir "$SNAP_COMMON/redis" \
   --daemonize no

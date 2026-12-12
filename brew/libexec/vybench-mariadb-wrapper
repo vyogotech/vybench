@@ -24,7 +24,11 @@ MARIADB_BASE="$(brew --prefix mariadb 2>/dev/null || echo /opt/homebrew/opt/mari
 
 if [ ! -d "$DATA_DIR/mysql" ]; then
   echo "vybench: Initializing MariaDB system database in $DATA_DIR..."
+  # --no-defaults must be the first argument so host my.cnf files (e.g.
+  # /opt/homebrew/etc/my.cnf or ~/.my.cnf for port 3306) cannot leak into
+  # vybench's dedicated MariaDB instance.
   mariadb-install-db \
+    --no-defaults \
     --basedir="$MARIADB_BASE" \
     --datadir="$DATA_DIR" \
     --auth-root-authentication-method=normal \
@@ -34,6 +38,7 @@ if [ ! -d "$DATA_DIR/mysql" ]; then
   INIT_SOCK="$DATA_DIR/init.sock"
 
   mariadbd \
+    --no-defaults \
     --basedir="$MARIADB_BASE" \
     --datadir="$DATA_DIR" \
     --socket="$INIT_SOCK" \
@@ -43,22 +48,31 @@ if [ ! -d "$DATA_DIR/mysql" ]; then
 
   for _ in $(seq 1 60); do
     [ -S "$INIT_SOCK" ] && break
+    kill -0 "$INIT_PID" 2>/dev/null || break
     sleep 1
   done
+  if [ ! -S "$INIT_SOCK" ]; then
+    echo "ERROR: bootstrap mariadbd did not open $INIT_SOCK" >&2
+    wait "$INIT_PID" 2>/dev/null || true
+    rm -f "$DATA_DIR/init.pid"
+    exit 1
+  fi
 
-  mariadb -u root -S "$INIT_SOCK" -e "
-    SET PASSWORD FOR 'root'@'localhost' = PASSWORD('$ROOT_PW');
-    CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '$ROOT_PW';
-    SET PASSWORD FOR 'root'@'127.0.0.1' = PASSWORD('$ROOT_PW');
-    GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
-    GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
-    FLUSH PRIVILEGES;"
+  mariadb --no-defaults -u root -S "$INIT_SOCK" <<EOF
+SET PASSWORD FOR 'root'@'localhost' = PASSWORD('$ROOT_PW');
+CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '$ROOT_PW';
+SET PASSWORD FOR 'root'@'127.0.0.1' = PASSWORD('$ROOT_PW');
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
+GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+FLUSH PRIVILEGES;
+EOF
 
-  mariadb-admin -u root -p"$ROOT_PW" -S "$INIT_SOCK" shutdown
+  MYSQL_PWD="$ROOT_PW" mariadb-admin --no-defaults -u root -S "$INIT_SOCK" shutdown
   wait "$INIT_PID" 2>/dev/null || true
   rm -f "$INIT_SOCK" "$DATA_DIR/init.pid"
 
-  echo "$ROOT_PW" > "$DATA_DIR/root_password"
+  (umask 077 && printf '%s\n' "$ROOT_PW" > "$DATA_DIR/root_password")
+  chmod 0600 "$DATA_DIR/root_password" 2>/dev/null || true
 
   # Seed root_password and socket path into common_site_config.json
   CFG="$BENCH_ROOT/sites/common_site_config.json"
@@ -84,6 +98,7 @@ if [ ! -e /tmp/mysql.sock ] || [ -L /tmp/mysql.sock ]; then
 fi
 
 exec mariadbd \
+  --no-defaults \
   --basedir="$MARIADB_BASE" \
   --datadir="$DATA_DIR" \
   --socket="$SOCKET" \

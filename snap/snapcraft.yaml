@@ -18,6 +18,9 @@ base: core24
 # it: every writable path is under $SNAP_COMMON, privileges are dropped to the
 # snapd-managed snap_daemon account, and configuration goes through snapctl.
 confinement: strict
+# LZO cuts packing from ~5-10 min (xz) to ~30s and speeds up cold startup of
+# bench/gunicorn/mariadbd on this ~1 GB payload, at ~20-30% larger download.
+compression: lzo
 
 # snapd creates this system account at install time on every distribution, giving
 # the daemons a portable non-root identity. Nothing in this snap runs as root:
@@ -38,10 +41,16 @@ environment:
   # NOTE: $SNAPCRAFT_ARCH_TRIPLET is a build-time variable and is not expanded
   # here on core24, so both triplets are listed literally. A non-existent
   # directory on LD_LIBRARY_PATH is ignored by the loader, so this is safe.
-  PATH: $SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$SNAP/bin:$SNAP/opt/frappe-bench/env/bin:$PATH
+  # $SNAP/bin first (busybox tar, node/yarn, isolated mariadb/mariadb-dump client
+  # wrappers), then the packaged venv ($SNAP/opt/frappe-bench/env/bin: python3=3.14,
+  # pip, bench) BEFORE $SNAP/usr/bin (where apt's python3=3.12 lives).
+  PATH: $SNAP/bin:$SNAP/opt/frappe-bench/env/bin:$SNAP/usr/sbin:$SNAP/usr/bin:$SNAP/sbin:$PATH
   LD_LIBRARY_PATH: $SNAP/usr/lib/x86_64-linux-gnu:$SNAP/usr/lib/aarch64-linux-gnu:$SNAP/usr/lib:$SNAP/lib/x86_64-linux-gnu:$SNAP/lib/aarch64-linux-gnu:$SNAP/lib:$LD_LIBRARY_PATH
-  PYTHONPATH: $SNAP/opt/frappe-bench/apps/frappe:$SNAP/opt/frappe-bench/env/lib/python3.14/site-packages
-  MYSQL_UNIX_PORT: $SNAP_COMMON/run/mysql.sock
+  # Only $SNAP/lib/python belongs on PYTHONPATH: it holds only sitecustomize.py
+  # and _vybench_snap_shim.py (the psutil confinement shim). Each bench's own
+  # venv resolves its own apps without leaking across multi-version benches.
+  # Keep in sync with PYTHONPATH in snap/local/bin/snap-common.sh.
+  PYTHONPATH: $SNAP/lib/python
   LC_ALL: C.UTF-8
   LANG: C.UTF-8
 
@@ -60,6 +69,15 @@ environment:
   FONTCONFIG_FILE: $SNAP/etc/fonts/fonts.conf
   FONTCONFIG_PATH: $SNAP/etc/fonts
 
+# Private /dev/shm mount (auto-connected by snapd's base declaration without
+# store review). glibc's sem_open(3) creates /dev/shm/sem.XXXXXX temporary files
+# before linking, which default AppArmor confinement denies with EACCES --
+# crashing Python's multiprocessing.Pool / SemLock (used by `bench build`'s
+# translation compiler and background workers) on Ubuntu/AppArmor hosts.
+plugs:
+  shared-memory:
+    private: true
+
 apps:
   # `home` (auto-connects on distros with classic snap support) is what lets
   # `bench restore ~/backup.sql.gz` and `bench backup --with-files` reach the
@@ -67,13 +85,13 @@ apps:
   # and is NOT auto-connected -- `snap connect vybench:removable-media` if wanted.
   bench:
     command: bin/bench-wrapper
-    plugs: [network, network-bind, home, removable-media]
+    plugs: [network, network-bind, home, removable-media, shared-memory]
 
   # The interactive TUI, also what `bench` opens when run bare in a terminal.
   # It runs bench and fpm on the user's behalf, so it needs bench's plugs.
   tui:
     command: bin/vybench-tui
-    plugs: [network, network-bind, home, removable-media]
+    plugs: [network, network-bind, home, removable-media, shared-memory]
 
   # fpm installs prebuilt Frappe app packages into the live bench: resolved,
   # checksum-verified, with their Python dependencies vendored as wheels, so an app
@@ -81,27 +99,33 @@ apps:
   # $SNAP_COMMON, never to the read-only payload.
   fpm:
     command: bin/fpm-wrapper
-    plugs: [network, network-bind, home, removable-media]
+    plugs: [network, network-bind, home, removable-media, shared-memory]
 
   mariadb:
     command: bin/mariadb-wrapper
     daemon: simple
     restart-condition: always
-    plugs: [network, network-bind]
+    restart-delay: 5s
+    plugs: [network, network-bind, shared-memory]
 
   redis:
     command: bin/redis-wrapper
     daemon: simple
     restart-condition: always
-    plugs: [network, network-bind]
+    restart-delay: 5s
+    plugs: [network, network-bind, shared-memory]
 
   # Web server. Serves gunicorn in production mode and `bench serve` (auto-reload)
   # in developer mode; the wrapper branches on `snapctl get mode`.
+  # `after` is ordering-only in systemd (not Requires=), so web still starts
+  # cleanly when mariadb or redis is external/disabled.
   web:
     command: bin/web-wrapper
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
-    plugs: [network, network-bind]
+    restart-delay: 5s
+    plugs: [network, network-bind, shared-memory]
 
   # One worker per queue, mirroring the supervisor programs that
   # `bench setup production` generates. Running only the default queue silently
@@ -112,42 +136,53 @@ apps:
   worker:
     command: bin/worker-wrapper default
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
-    plugs: [network, network-bind, home]
+    restart-delay: 5s
+    plugs: [network, network-bind, home, shared-memory]
 
   worker-short:
     command: bin/worker-wrapper short
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
-    plugs: [network, network-bind, home]
+    restart-delay: 5s
+    plugs: [network, network-bind, home, shared-memory]
 
   worker-long:
     command: bin/worker-wrapper long
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
-    plugs: [network, network-bind, home]
+    restart-delay: 5s
+    plugs: [network, network-bind, home, shared-memory]
 
   # Without this, nothing scheduled ever runs: no email queue flush, no auto-repeat.
   scheduler:
     command: bin/scheduler-wrapper
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
-    plugs: [network, network-bind]
+    restart-delay: 5s
+    plugs: [network, network-bind, shared-memory]
 
   # Node realtime server. Frappe's live updates/notifications need this.
   socketio:
     command: bin/socketio-wrapper
     daemon: simple
+    after: [mariadb, redis]
     restart-condition: always
-    plugs: [network, network-bind]
+    restart-delay: 5s
+    plugs: [network, network-bind, shared-memory]
 
   # Developer-mode asset rebuilder. Off unless `snap set vybench mode=developer`.
   watch:
     command: bin/watch-wrapper
     daemon: simple
     restart-condition: always
+    restart-delay: 5s
     install-mode: disable
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Opt-in reverse proxy. Disabled by default because binding :80 collides with
   # any web server already on the host, and gunicorn already serves statics.
@@ -155,19 +190,21 @@ apps:
   nginx:
     command: bin/nginx-wrapper
     daemon: simple
+    after: [web, socketio]
     restart-condition: always
+    restart-delay: 5s
     install-mode: disable
-    plugs: [network, network-bind]
+    plugs: [network, network-bind, shared-memory]
 
   # Client tools: they connect, they never listen, so no network-bind. `home` is
   # what makes redirection useful -- `vybench.mysqldump db > ~/dump.sql` writes
   # to the invoking user's directory, and `mysql < ~/schema.sql` reads from it.
   mysql:
-    command: usr/bin/mariadb
+    command: bin/mariadb
     plugs: [network, home]
 
   mysqldump:
-    command: usr/bin/mariadb-dump
+    command: bin/mariadb-dump
     plugs: [network, home]
 
   redis-cli:
@@ -183,7 +220,10 @@ parts:
     source: snap/local
     override-build: |
       craftctl default
+      find "$SNAPCRAFT_PART_INSTALL" -name '__pycache__' -exec rm -rf {} +
+      find "$SNAPCRAFT_PART_INSTALL" -name '*.pyc' -delete
       chmod 755 $SNAPCRAFT_PART_INSTALL/bin/*
+      chmod -R a+rX $SNAPCRAFT_PART_INSTALL/lib
       # `tar` for everything that runs inside the snap. The base's GNU tar 1.35
       # probes openat2(2), which snapd's seccomp policy denies with EPERM rather
       # than ENOSYS -- and tar only falls back on ENOSYS, so every archive it
@@ -194,6 +234,10 @@ parts:
       # lines frappe uses (`tar cf - X | gzip`, `tar xvf F --strip 2`). It sits in
       # $SNAP/bin, which precedes the base's /usr/bin on PATH.
       ln -sf ../usr/bin/busybox $SNAPCRAFT_PART_INSTALL/bin/tar
+      # Isolate MariaDB clients (`mariadb`, `mysql`, `mariadb-dump`, `mysqldump`)
+      # from host /etc/mysql option files (issue #4).
+      ln -sf mariadb $SNAPCRAFT_PART_INSTALL/bin/mysql
+      ln -sf mariadb-dump $SNAPCRAFT_PART_INSTALL/bin/mysqldump
 
   # ── Interactive TUI and multi-bench CLI ────────────────────────────────────
   # bench-wrapper hands a bare `bench`, `bench tui`, and the multi-bench
@@ -250,6 +294,10 @@ parts:
       - ca-certificates
       - gcc
       - make
+      - pkg-config          # required by bench init/get-app (mysqlclient, C extensions)
+      - postgresql-client   # psql, pg_dump, pg_restore for PostgreSQL benches
+      - sqlite3             # Frappe v16 SQLite benches
+      - less                # Frappe `bench mariadb` uses --pager=less -SFX
       - jq
       - socat
       - wkhtmltopdf
@@ -264,6 +312,25 @@ parts:
       - fontconfig-config
       - fonts-liberation
       - fonts-dejavu-core
+    override-build: |
+      craftctl default
+      # Debian's postgresql-client points /usr/bin/{psql,pg_dump,...} at
+      # pg_wrapper (a Perl script that looks in /etc/postgresql and
+      # /usr/lib/postgresql on the host/base, failing under strict confinement).
+      # Replace them with relative symlinks straight to the staged client binaries.
+      PG_BIN_DIR=$(find "$SNAPCRAFT_PART_INSTALL/usr/lib/postgresql" -mindepth 2 -maxdepth 2 -name bin -type d 2>/dev/null | sort -V | tail -1 || true)
+      if [ -n "$PG_BIN_DIR" ]; then
+        PG_VER=$(basename "$(dirname "$PG_BIN_DIR")")
+        mkdir -p "$SNAPCRAFT_PART_INSTALL/usr/bin"
+        for bin in "$PG_BIN_DIR"/*; do
+          [ -f "$bin" ] || continue
+          b=$(basename "$bin")
+          ln -sfn "../lib/postgresql/$PG_VER/bin/$b" "$SNAPCRAFT_PART_INSTALL/usr/bin/$b"
+        done
+      fi
+      test -e "$SNAPCRAFT_PART_INSTALL/usr/bin/psql" \
+        && test -e "$SNAPCRAFT_PART_INSTALL/usr/bin/pg_dump" \
+        || { echo "FATAL: postgresql-client binaries (psql/pg_dump) missing or broken"; exit 1; }
 
   # ── 2. Redis (compiled from source with MALLOC=libc for cross-arch safety) ──
   redis-server:
@@ -366,7 +433,9 @@ parts:
         # Configure yarn
         yarn config set ignore-engines true || true
 
-        # bench init creates $SNAPCRAFT_PART_INSTALL/opt/frappe-bench from scratch
+        # bench init creates $SNAPCRAFT_PART_INSTALL/opt/frappe-bench from scratch.
+        # bench's setup_procfile() checks os.environ.get("CI") to skip watch.
+        unset CI
         cd $SNAPCRAFT_PART_INSTALL/opt
         rm -rf frappe-bench
         /tmp/bench-bootstrap/env/bin/bench init \
@@ -390,10 +459,19 @@ parts:
         /tmp/bench-bootstrap/env/bin/bench get-app erpnext --branch version-16
       "
 
-      # --- Bundle Python 3.14 and fix virtualenv symlinks ---
-      mkdir -p $SNAPCRAFT_PART_INSTALL/usr/bin $SNAPCRAFT_PART_INSTALL/usr/lib
-      cp -a /usr/bin/python3.14* $SNAPCRAFT_PART_INSTALL/usr/bin/
-      cp -a /usr/lib/python3.14 $SNAPCRAFT_PART_INSTALL/usr/lib/
+      # --- Bundle Python 3.14, C headers, and fix virtualenv symlinks ---
+      mkdir -p "$SNAPCRAFT_PART_INSTALL/usr/bin" "$SNAPCRAFT_PART_INSTALL/usr/lib" \
+        "$SNAPCRAFT_PART_INSTALL/usr/include/$ARCH_TRIPLET"
+      cp -a /usr/bin/python3.14* "$SNAPCRAFT_PART_INSTALL/usr/bin/"
+      cp -a /usr/lib/python3.14 "$SNAPCRAFT_PART_INSTALL/usr/lib/"
+      cp -a /usr/include/python3.14 "$SNAPCRAFT_PART_INSTALL/usr/include/"
+      if [ -d "/usr/include/$ARCH_TRIPLET/python3.14" ]; then
+        cp -a "/usr/include/$ARCH_TRIPLET/python3.14" "$SNAPCRAFT_PART_INSTALL/usr/include/$ARCH_TRIPLET/"
+      fi
+      chmod -R a+rX "$SNAPCRAFT_PART_INSTALL/usr/include"
+      test -e "$SNAPCRAFT_PART_INSTALL/usr/include/python3.14/Python.h" \
+        && test -e "$SNAPCRAFT_PART_INSTALL/usr/include/python3.14/pyconfig.h" \
+        || { echo "FATAL: python3.14 headers (Python.h/pyconfig.h) missing or dangling"; exit 1; }
 
       VENV_BIN=$SNAPCRAFT_PART_INSTALL/opt/frappe-bench/env/bin
       rm -f $VENV_BIN/python3.14 $VENV_BIN/python $VENV_BIN/python3
@@ -404,8 +482,13 @@ parts:
       ln -sf python3.14 $VENV_BIN/python3
       ln -sf python3.14 $VENV_BIN/python
 
-      # Fix build-time shebangs in venv executables
-      find $VENV_BIN -type f -exec sed -i '1s|^#!/.*/python.*|#!/usr/bin/env python3|' {} + 2>/dev/null || true
+      # Fix build-time shebangs in text scripts only (never touch ELF binaries like uv/uvx)
+      for f in "$VENV_BIN"/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        if head -c 2 "$f" 2>/dev/null | grep -q '^#!'; then
+          sed -i '1s|^#!/.*/python.*|#!/usr/bin/env python3|' "$f"
+        fi
+      done
 
       # Fail the build loudly if the relative depth ever regresses.
       test -e "$VENV_BIN/python3.14" \
@@ -423,11 +506,24 @@ parts:
         "$PYVENV_CFG"
       echo "--- pyvenv.cfg after rewrite ---"; cat "$PYVENV_CFG"
 
-      # Rewrite build-time part install paths in site-packages pth files to runtime snap path
+      # Rewrite build-time part install paths in site-packages metadata to runtime snap path
       SITE_PACKAGES=$SNAPCRAFT_PART_INSTALL/opt/frappe-bench/env/lib/python3.14/site-packages
       if [ -d "$SITE_PACKAGES" ]; then
-        find "$SITE_PACKAGES" -type f \( -name "*.pth" -o -name "*.py" -o -name "*.egg-link" \) \
+        find "$SITE_PACKAGES" -type f \( -name "*.pth" -o -name "*.py" -o -name "*.egg-link" -o -name "direct_url.json" \) \
           -exec sed -i "s|$SNAPCRAFT_PART_INSTALL/opt/frappe-bench|/snap/vybench/current/opt/frappe-bench|g" {} + 2>/dev/null || true
+        if grep -rnF "$SNAPCRAFT_PART_INSTALL" "$SITE_PACKAGES" --include="*.pth" --include="*.egg-link" --include="__editable__*.py" --include="direct_url.json" 2>/dev/null; then
+          echo "FATAL: build-time paths remain in site-packages metadata"; exit 1
+        fi
+        # Load the psutil confinement shim (snap/local/lib/python) even when
+        # PYTHONPATH is cleared. The `import` line loads it directly, so this
+        # does not depend on our sitecustomize.py winning the module search.
+        # It is a no-op when the shim is absent (e.g. after `snap revert` to a
+        # revision without it): a bare `import` would print a traceback on
+        # every interpreter start. Keep in sync with snap-common.sh.
+        # materialise_bench rewrites this file for developer-mode benches.
+        printf '%s\n%s\n' /snap/vybench/current/lib/python \
+          'import importlib.util as _u; _u.find_spec("_vybench_snap_shim") and __import__("_vybench_snap_shim")' \
+          > "$SITE_PACKAGES/_vybench_snap.pth"
       fi
 
       # --- Replace the build-time common_site_config.json ---
@@ -473,6 +569,11 @@ parts:
 
       # Remove external symlinks created by pip/node/yarn across all apps that fail snapcraft validation
       find $SNAPCRAFT_PART_INSTALL/opt/frappe-bench/apps -type l -name "node_modules" -delete
+      # deadsnakes ships a stdlib sitecustomize.py (Ubuntu's apport hook) that
+      # cannot work inside the snap. Removing it also means the only
+      # sitecustomize any snap interpreter can find is ours in $SNAP/lib/python
+      # (the psutil confinement shim). The shim does not rely on this alone --
+      # _vybench_snap.pth imports it directly -- but keep the rm.
       rm -f $SNAPCRAFT_PART_INSTALL/usr/lib/python3.14/sitecustomize.py
 
       # Fail the build if any absolute build-tree or external symlinks remain in the snap

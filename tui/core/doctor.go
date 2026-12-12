@@ -985,12 +985,48 @@ func checkDBRoot(benchPath string, r *Report) {
 		})
 		return
 	}
+	if DetectPlatform() == PlatformSnap {
+		ds := SnapDatastores()
+		if ds.Redis == "none" {
+			r.add(Finding{
+				Check: "database", Severity: SevWarn,
+				Title:  "Redis component is disabled (redis.provider=none)",
+				Detail: "The web and worker services stay off until Redis is configured: sudo snap set " + InstanceName() + " redis.provider=bundled (or redis.provider=external redis.url=redis://<host>:6379).",
+			})
+		}
+	}
 	engine, _ := cfg["db_type"].(string)
 	if engine == "" {
 		engine = "mariadb"
 	}
 	if engine != "mariadb" {
 		return
+	}
+	if DetectPlatform() == PlatformSnap {
+		ds := SnapDatastores()
+		switch ds.MariaDB {
+		case "none":
+			r.add(Finding{
+				Check: "database", Severity: SevWarn,
+				Title:  "MariaDB component is disabled (mariadb.provider=none)",
+				Detail: "Add a database with: sudo snap set " + InstanceName() + " mariadb.provider=bundled (or mariadb.provider=external mariadb.host=<host>).",
+			})
+			return
+		case "external":
+			host := ds.DBHost
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			port := ds.DBPort
+			if port == 0 {
+				port = 3306
+			}
+			r.add(Finding{
+				Check: "database", Severity: SevOK,
+				Title: fmt.Sprintf("external MariaDB configured (%s:%d); pass --db-root-password to bench new-site", host, port),
+			})
+			return
+		}
 	}
 	if ResolveMariaDBRootPassword(benchPath, "") == "" {
 		r.add(Finding{

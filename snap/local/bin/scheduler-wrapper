@@ -3,6 +3,7 @@ set -e
 
 . "$SNAP/bin/snap-common.sh"
 
+require_datastores_for_service scheduler
 bootstrap_common
 # The active bench, resolved by snap-common.sh (current-bench, else the legacy one).
 BENCH_DIR="$LIVE_BENCH"

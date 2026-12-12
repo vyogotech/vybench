@@ -17,6 +17,15 @@ cat <<'EOF'
 
   ─────────────────────────────────────────────
 
+  FIRST-TIME SETUP (alias + group access [+ developer mode], one command)
+
+    curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh -s -- --dev
+
+    Or by hand:
+    sudo snap alias vybench.bench bench
+    sudo usermod -aG snap_daemon $USER && newgrp snap_daemon
+
   QUICK START
 
     sudo snap alias vybench.bench bench     # alias for convenience
@@ -52,6 +61,17 @@ cat <<'EOF'
     sudo snap set vybench nginx-port=8080   # set nginx port
     sudo snap set vybench bind=0.0.0.0      # expose on LAN
     sudo snap get vybench mode              # view current mode
+
+  DATASTORES (MariaDB & Redis: bundled | external | none)
+
+    sudo snap set vybench mariadb.provider=external mariadb.host=db.lan
+    sudo snap set vybench mariadb.provider=none        # stop & disable (keeps data)
+    sudo snap set vybench mariadb.purge=true           # delete bundled DB data
+    sudo snap set vybench mariadb.provider=bundled     # add/re-enable bundled DB
+    sudo snap set vybench redis.provider=external redis.url=redis://cache.lan:6379
+    sudo snap set vybench redis.provider=none          # stop & disable Redis
+    sudo snap set vybench redis.purge=true             # delete bundled Redis data
+    sudo snap get vybench mariadb redis                # inspect datastore config
 
   CLIENT TOOLS
 

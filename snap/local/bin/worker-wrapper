@@ -6,6 +6,7 @@ set -e
 # Queue name comes from the app definition (bin/worker-wrapper <queue>).
 QUEUE="${1:-default}"
 
+require_datastores_for_service "worker"
 bootstrap_common
 # The active bench, resolved by snap-common.sh (current-bench, else the legacy one).
 BENCH_DIR="$LIVE_BENCH"

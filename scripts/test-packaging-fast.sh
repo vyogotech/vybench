@@ -38,7 +38,7 @@ try()  { if eval "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
 echo "==> static checks"
 
 for f in "$ROOT"/scripts/*.sh "$ROOT"/scripts/lib/*.sh "$ROOT"/scripts/templates/vybench-setup \
-         "$ROOT"/snap/local/bin/* "$ROOT"/brew/bin/* "$ROOT"/brew/libexec/*; do
+         "$ROOT"/snap/local/bin/* "$ROOT"/snap/hooks/* "$ROOT"/brew/bin/* "$ROOT"/brew/libexec/*; do
   [ -f "$f" ] || continue
   case "$f" in *.json|*.template) continue ;; esac
   if bash -n "$f" 2>/dev/null; then :; else bad "shell syntax: ${f#"$ROOT"/}"; fi
@@ -48,6 +48,7 @@ ok "shell syntax (all scripts)"
 if command -v shellcheck >/dev/null 2>&1; then
   if shellcheck -S warning "$ROOT"/scripts/*.sh "$ROOT"/scripts/lib/*.sh \
        "$ROOT"/scripts/templates/vybench-setup \
+       "$ROOT"/snap/local/bin/* "$ROOT"/snap/hooks/* \
        "$ROOT"/brew/bin/* "$ROOT"/brew/libexec/* 2>/dev/null; then
     ok "shellcheck (warning level)"
   else
@@ -82,6 +83,29 @@ missing=need-set(c)
 sys.exit(1) if missing else None\""
 
 try "nginx template has not drifted" "$ROOT/scripts/check-nginx-template-drift.sh"
+try "validate-snap.sh static check passes" "'$ROOT/scripts/validate-snap.sh' '$ROOT/snap/snapcraft.yaml'"
+
+# Snap and Homebrew MariaDB wrappers must pass --no-defaults as the FIRST
+# argument of every MariaDB invocation (mariadb-install-db, bootstrap mariadbd,
+# mariadb, mariadb-admin, exec mariadbd) so host /etc/mysql/mariadb.conf.d/
+# provider_*.cnf or my.cnf cannot leak into the isolated server on WSL2 /
+# non-AppArmor / macOS hosts (issue #4). A grep count cannot check this: it
+# counts comments and cannot see argument position.
+try "snap mariadb-wrapper isolates from host my.cnf (--no-defaults first)" \
+    "python3 -B '$ROOT/scripts/check-mariadb-no-defaults.py' --min 5 '$ROOT/snap/local/bin/mariadb-wrapper'"
+try "brew vybench-mariadb-wrapper isolates from host my.cnf (--no-defaults first)" \
+    "python3 -B '$ROOT/scripts/check-mariadb-no-defaults.py' --min 5 '$ROOT/brew/libexec/vybench-mariadb-wrapper'"
+
+# Snap runtime Python: the psutil confinement shim (issue #3), the legacy
+# frappe-patch revert helper, the MariaDB checker's own negative tests, and the
+# PYTHONPATH/.pth wiring. Output is shown on failure -- a bare FAIL line for a
+# 26-test suite would send whoever hits it digging.
+if out=$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$ROOT/scripts/tests/test_snap_runtime.py" 2>&1); then
+  ok "snap runtime shims + revert helper + mariadb checker ($(printf '%s\n' "$out" | grep -Eo 'Ran [0-9]+ tests' || echo 'unit tests'))"
+else
+  bad "snap runtime shims + revert helper + mariadb checker" "see output below"
+  printf '%s\n' "$out" | tail -40 | sed 's/^/        /'
+fi
 
 echo "==> synthetic payload"
 # Minimal tree containing exactly what the stager asserts, and nothing else.

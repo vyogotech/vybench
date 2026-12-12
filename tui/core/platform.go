@@ -216,6 +216,12 @@ func BenchCommand(benchPath string, args ...string) (*exec.Cmd, error) {
 // wrapper supplies one itself (the Homebrew wrapper injects $PYTHON).
 func initPython() string {
 	if DetectPlatform() == PlatformSnap {
+		if snap := os.Getenv("SNAP"); strings.HasPrefix(snap, "/snap/") {
+			stable := filepath.Join("/snap", InstanceName(), "current", "usr", "bin", "python3.14")
+			if isExecutable(stable) {
+				return stable
+			}
+		}
 		if p := filepath.Join(os.Getenv("SNAP"), "usr", "bin", "python3.14"); isExecutable(p) {
 			return p
 		}

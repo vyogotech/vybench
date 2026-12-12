@@ -5,6 +5,7 @@ set -e
 
 . "$SNAP/bin/snap-common.sh"
 
+require_datastores_for_service nginx
 bootstrap_common
 reexec_as_daemon "$0" "$@"
 
@@ -50,6 +51,10 @@ envsubst '${BENCH_SITES}
 #   snap set vybench nginx-port=8080
 LISTEN="$(snapctl get nginx-port 2>/dev/null || true)"
 if [ -n "$LISTEN" ]; then
+  if ! printf '%s' "$LISTEN" | grep -Eq '^[0-9]{1,5}$' || [ "$LISTEN" -lt 1 ] || [ "$LISTEN" -gt 65535 ]; then
+    echo "$SNAP_NAME.nginx: invalid nginx-port '$LISTEN'; refusing to start" >&2
+    exit 1
+  fi
   sed -i "s/^  listen [0-9]\+;/  listen $LISTEN;/" "$CONF_DIR/conf.d/frappe.conf"
 fi
 

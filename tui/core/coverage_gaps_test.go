@@ -315,7 +315,7 @@ func TestPlatformEnvStubs(t *testing.T) {
 	if !strings.Contains(RestartHint(), "vybench") && RestartHint() == "" {
 		t.Fatal("empty restart hint")
 	}
-	if StableBenchPath() == "" && PackagedBenchPath() == "" && DetectPlatform() == PlatformUnknown {
+	if (StableBenchPath() != "" || PackagedBenchPath() != "") && DetectPlatform() == PlatformUnknown {
 		t.Fatal("unknown platform still has a packaged path")
 	}
 

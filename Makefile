@@ -3,7 +3,7 @@ FRAPPE_BRANCH ?= version-16
 FRAPPE_APPS ?= erpnext
 VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: help payload deb rpm snap snap-remote brew brew-audit brew-test brew-local-test brew-sha test drift-check validate-snap tui tui-test
+.PHONY: help payload deb rpm snap snap-try snap-remote brew brew-audit brew-test brew-local-test brew-sha test drift-check validate-snap tui tui-test
 help:
 	@echo "tui          - build the TUI / multi-bench CLI into brew/bin/vybench-tui"
 	@echo "tui-test     - vet and test the TUI (race detector on)"
@@ -11,6 +11,7 @@ help:
 	@echo "deb          - build a .deb from the payload in dist/"
 	@echo "rpm          - build an .rpm from the payload in dist/"
 	@echo "snap         - build the vybench snap for the host arch (needs snapcraft; Linux only)"
+	@echo "snap-try     - fast (~15s) wrapper/hook/TUI overlay onto an existing .snap via snap try"
 	@echo "snap-remote  - build amd64 AND arm64 on Launchpad (source becomes public)"
 	@echo "brew         - install the Homebrew formula from source (macOS only)"
 	@echo "brew-audit   - run brew audit checks on the formula"
@@ -75,6 +76,9 @@ brew-local-test:
 
 snap:
 	mkdir -p dist && snapcraft pack --output=dist/vybench_$(shell uname -m).snap
+
+snap-try:
+	./scripts/dev-try-snap.sh $(SNAP_FILE)
 
 # Builds every architecture in snapcraft.yaml's `platforms` on Canonical's
 # Launchpad build farm. This is how arm64 gets built without a GitHub Team plan

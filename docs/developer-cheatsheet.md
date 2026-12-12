@@ -19,6 +19,13 @@ vybench start
 
 ### Linux (Snap)
 ```bash
+# One step: install + bench alias + snap_daemon group + developer mode
+curl -fsSL https://raw.githubusercontent.com/vyogotech/vybench/main/scripts/install-snap.sh | sh -s -- --dev
+newgrp snap_daemon                        # apply group now (or log out/in)
+```
+
+Or by hand:
+```bash
 # Install stable
 sudo snap install vybench
 
@@ -28,6 +35,9 @@ newgrp snap_daemon                        # apply immediately (or log out/in)
 
 # Alias for convenience
 sudo snap alias vybench.bench bench
+
+# Writable apps/ and env/ for get-app, new-app, build, watch, pip
+sudo snap set vybench mode=developer
 ```
 
 After this, all `bench` commands below run **without `sudo`**.
